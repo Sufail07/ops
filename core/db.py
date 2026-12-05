@@ -195,6 +195,32 @@ class Database:
         if stmts:
             self._write_batch(stmts)
 
+    # ----- Slack click queue (written by the edge doorbell, drained here) -------------------------
+    def queue_slack_click(self, kind: str, slack_user_id: str, action_id: str | None, payload: dict[str, Any],
+                          response_url: str | None = None, channel_id: str | None = None,
+                          message_ts: str | None = None) -> int | None:
+        """Record one Slack interaction for the next drain. The Worker does this directly in
+        production; this exists for tests and for a local run with no Worker in front of it.
+
+        Returns None when the interaction was already queued -- Slack retries a delivery it believes
+        failed, and a retried Done must not be acted on twice.
+        """
+        rows = self._exec("""INSERT INTO slack_clicks(kind, slack_user_id, action_id, payload,
+                                                      response_url, channel_id, message_ts)
+                             VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                          (kind, slack_user_id, action_id, Jsonb(payload), response_url, channel_id, message_ts))
+        return rows[0]["id"] if rows else None
+
+    def pending_clicks(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Oldest first: a Slipping request must not be processed before the Done that preceded it."""
+        return self._exec("SELECT * FROM slack_clicks WHERE processed_at IS NULL ORDER BY id LIMIT %s", (limit,))
+
+    def mark_click_processed(self, click_id: int, error: str | None = None) -> None:
+        """Always called, success or failure. A row left unprocessed would be retried forever and
+        one permanently bad click would wedge the queue behind it."""
+        self._exec("UPDATE slack_clicks SET processed_at = now(), error = %s WHERE id = %s",
+                   (error[:500] if error else None, click_id))
+
     def digest_recipients_since(self, since: datetime) -> set[str]:
         """Who already has a morning digest queued since `since` (local midnight).
 

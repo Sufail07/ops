@@ -72,7 +72,7 @@ def _founder_lane(s: Settings, db: Database, bot_token: str | None) -> Lane | No
         from core.slack.notifier import SlackNotifier
         # No alerts channel, ever: an undeliverable founder message is dropped, not broadcast.
         notifier = SlackNotifier(fdb, bot_token, None, never_broadcast=True,
-                                 approver_dms=s.founder_slack_ids)
+                                 approver_dms=s.founder_slack_ids, lane=FOUNDER)
     return Lane(FOUNDER, fdb, NotionClient(s.notion_founder_pat), notifier,
                 s.notion_founder_tasks_ds, s.notion_founder_projects_ds, s.notion_founder_meetings_ds,
                 frozenset(s.founder_slack_ids))

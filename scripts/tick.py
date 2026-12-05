@@ -112,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="print meeting notes waiting to be read (for the routine agent)")
     mode.add_argument("--notes-save", metavar="FILE",
                       help="store extractions the agent produced; non-zero exit on invalid output")
+    mode.add_argument("--drain", action="store_true",
+                      help="run the Slack clicks the edge doorbell queued")
     ap.add_argument("--dry", action="store_true", help="with --digest: show what would be sent")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what each step is doing")
     args = ap.parse_args(argv)
@@ -136,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
             result = _notes_pending(rt, hours, now)
         elif args.notes_save:
             result = _notes_save(rt, hours, now, args.notes_save)
+        elif args.drain:
+            from core.slack.drain import drain
+            result = drain(rt, cfg, hours.local_today(now))
         else:
             result = run_poll(rt, cfg, now)
     except Exception as e:  # noqa: BLE001  one bad run must exit cleanly, not dump a traceback at a cron

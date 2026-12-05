@@ -90,7 +90,7 @@ def handle_slip_submit(rt: Runtime, cfg: Settings, body: dict, client: Any) -> N
     lane = rt.lane_for(d.get("lane")) or rt.active_lanes()[TEAM]
     client.chat_postMessage(channel=uid, text=f"✅ {res.text} "
                             + ("A founder will review it." if lane.confidential else "A lead will review it."))
-    card = B.date_change_card(d["meeting_id"], d["local_id"], d["payload"], d["preview"])
+    card = B.date_change_card(d["meeting_id"], d["local_id"], d["payload"], d["preview"], lane=lane.name)
     if lane.confidential:
         # Founder work: only the named approvers, and never the shared channel as a fallback.
         targets: list[str | None] = list(lane.approvers)
@@ -113,7 +113,7 @@ def handle_date_change_button(rt: Runtime, cfg: Settings, approve: bool, body: d
     msg = body["message"]
     client.chat_update(channel=body["channel"]["id"], ts=msg["ts"], text=msg.get("text", ""),
                        blocks=B.date_change_card(meeting_id, local_id, row["payload"], [], res.data["status"],
-                                                 res.data["decided_by"]))
+                                                 res.data["decided_by"], lane.name))
     if approve:
         # downstream owners hear about it now, not in 5 minutes -- in that task's lane only
         sync_in_background(rt, cfg, rt.lane_for(res.data.get("lane")))
@@ -135,7 +135,7 @@ def handle_proposal_button(rt: Runtime, cfg: Settings, approve: bool, scope: str
     goals = {g.id: g.name for g in lane.db.load_graph_inputs()[1]}
     client.chat_update(channel=body["channel"]["id"], ts=msg["ts"], text=msg.get("text", ""),
                        blocks=B.proposals_card(meeting_id, m.group(1) if m else "meeting",
-                                               lane.db.get_proposals(meeting_id), goals))
+                                               lane.db.get_proposals(meeting_id), goals, lane.name))
     _ephemeral(client, body, res.text)
     if approve:
         sync_in_background(rt, cfg, lane)

@@ -41,23 +41,37 @@ def _who(lane: Lane, slack_uid: str) -> tuple[Person | None, list[Person]]:
     return next((p for p in people if p.slack_user_id == slack_uid), None), people
 
 
-def lane_of_task(rt: Runtime, task_id: str) -> tuple[Lane | None, Task | None]:
+def _ordered(rt: Runtime, prefer: str | None):
+    """Lanes to search, the hinted one first.
+
+    Buttons carry their lane in the action_id (core/slack/blocks.py:action_id) and Slack HMAC-signs
+    the payload, so the hint is trustworthy. Honouring it means one database is queried instead of
+    every one -- and it disambiguates if two lanes ever did hold the same id. The scan remains as
+    the fallback for buttons posted before the marker existed.
+    """
+    lanes = rt.active_lanes()
+    if prefer and prefer in lanes:
+        return [lanes[prefer], *(v for k, v in lanes.items() if k != prefer)]
+    return list(lanes.values())
+
+
+def lane_of_task(rt: Runtime, task_id: str, prefer: str | None = None) -> tuple[Lane | None, Task | None]:
     """Which lane holds this task? Answered by looking, not by a flag on the row.
 
     A button carries only a page id, so the lane has to be recovered before anything is checked or
     written -- it decides both the permission rule and which Notion key performs the write. Lanes
     hold disjoint sets of Notion page ids, so at most one can match.
     """
-    for lane in rt.active_lanes().values():
+    for lane in _ordered(rt, prefer):
         tasks, _ = lane.db.load_graph_inputs()
         if (t := next((t for t in tasks if t.id == task_id), None)):
             return lane, t
     return None, None
 
 
-def lane_of_meeting(rt: Runtime, meeting_id: str) -> Lane | None:
+def lane_of_meeting(rt: Runtime, meeting_id: str, prefer: str | None = None) -> Lane | None:
     """Which lane holds this meeting's proposals? Same reasoning as lane_of_task."""
-    for lane in rt.active_lanes().values():
+    for lane in _ordered(rt, prefer):
         if lane.db.get_proposals(meeting_id):
             return lane
     return None
@@ -95,8 +109,8 @@ UNLINKED = ActionResult(False, "I don't know which team member you are yet, so I
 NO_TASK = ActionResult(False, "That task no longer exists in Notion.")
 
 
-def mark_done(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
-    lane, task = lane_of_task(rt, task_id)
+def mark_done(rt: Runtime, slack_uid: str, task_id: str, prefer: str | None = None) -> ActionResult:
+    lane, task = lane_of_task(rt, task_id, prefer)
     if lane is None or task is None:
         return NO_TASK
     person, _ = _who(lane, slack_uid)
@@ -111,8 +125,8 @@ def mark_done(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
                         {"title": task.title, "lane": lane.name})
 
 
-def confirm_on_track(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
-    lane, task = lane_of_task(rt, task_id)
+def confirm_on_track(rt: Runtime, slack_uid: str, task_id: str, prefer: str | None = None) -> ActionResult:
+    lane, task = lane_of_task(rt, task_id, prefer)
     if lane is None or task is None:
         return NO_TASK
     person, _ = _who(lane, slack_uid)
@@ -125,9 +139,9 @@ def confirm_on_track(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
     return ActionResult(True, f"👍 {person.name} confirmed “{task.title}” is on track.", {"lane": lane.name})
 
 
-def slip_precheck(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
+def slip_precheck(rt: Runtime, slack_uid: str, task_id: str, prefer: str | None = None) -> ActionResult:
     """Can this person propose a new date for this task? (checked before the modal opens)"""
-    lane, task = lane_of_task(rt, task_id)
+    lane, task = lane_of_task(rt, task_id, prefer)
     if lane is None or task is None:
         return NO_TASK
     person, _ = _who(lane, slack_uid)
@@ -139,9 +153,9 @@ def slip_precheck(rt: Runtime, slack_uid: str, task_id: str) -> ActionResult:
 
 
 def request_date_change(rt: Runtime, slack_uid: str, task_id: str, new_due: date, reason: str | None,
-                        today: date) -> ActionResult:
+                        today: date, prefer: str | None = None) -> ActionResult:
     """Creates a REQUEST only. Notion is untouched until a lead approves."""
-    lane, task = lane_of_task(rt, task_id)
+    lane, task = lane_of_task(rt, task_id, prefer)
     if lane is None or task is None:
         return NO_TASK
     person, people = _who(lane, slack_uid)
@@ -167,8 +181,9 @@ def request_date_change(rt: Runtime, slack_uid: str, task_id: str, new_due: date
                          "preview": preview, "lane": lane.name})
 
 
-def decide_date_change(rt: Runtime, slack_uid: str, meeting_id: str, local_id: str, approve: bool) -> ActionResult:
-    lane = lane_of_meeting(rt, meeting_id)
+def decide_date_change(rt: Runtime, slack_uid: str, meeting_id: str, local_id: str, approve: bool,
+                       prefer: str | None = None) -> ActionResult:
+    lane = lane_of_meeting(rt, meeting_id, prefer)
     if lane is None:
         return ActionResult(False, "I can't find that request.")
     person, people = _who(lane, slack_uid)
@@ -199,14 +214,15 @@ def decide_date_change(rt: Runtime, slack_uid: str, meeting_id: str, local_id: s
 
 
 def decide_meeting_proposals(rt: Runtime, cfg: Settings, slack_uid: str, meeting_id: str,
-                             local_ids: list[str] | None, approve: bool) -> ActionResult:
+                             local_ids: list[str] | None, approve: bool,
+                             prefer: str | None = None) -> ActionResult:
     """Approve (create Notion tasks) or reject proposals from a meeting. local_ids=None means all still pending.
 
     The lane decides three things at once: which database holds the proposals, who is allowed to
     decide them, and which Notion key creates the pages. A founder proposal can therefore only ever
     become a page in the founder Tasks database, approved by a founder.
     """
-    lane = lane_of_meeting(rt, meeting_id)
+    lane = lane_of_meeting(rt, meeting_id, prefer)
     if lane is None:
         return ActionResult(False, "Nothing left to decide there.")
     person, people = _who(lane, slack_uid)

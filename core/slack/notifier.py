@@ -11,6 +11,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 
 from core.alerts.format import Alert
 from core.db import Database
+from core.lane import TEAM
 from core.models import match_person
 from core.slack import blocks as B
 
@@ -20,7 +21,7 @@ log = logging.getLogger("ops.slack")
 class SlackNotifier:
     def __init__(self, db: Database, bot_token: str, alerts_channel: str | None, client: Any | None = None,
                  people_ttl: float = 60.0, *, never_broadcast: bool = False,
-                 approver_dms: Sequence[str] = ()):
+                 approver_dms: Sequence[str] = (), lane: str = TEAM):
         self.db = db
         # The morning digest posts a DM per person in one loop, which is the first thing here to hit a
         # 429. The handler honours Retry-After; the outbox back-off is the backstop behind it.
@@ -32,6 +33,8 @@ class SlackNotifier:
         # cards go instead of to a channel.
         self.never_broadcast = never_broadcast
         self.approver_dms = tuple(approver_dms)
+        # Carried into every action_id so the edge doorbell knows which database a click belongs to.
+        self.lane = lane
         self._ttl = people_ttl
         self._people: list = []
         self._people_at = 0.0
@@ -51,7 +54,7 @@ class SlackNotifier:
 
     def send(self, alert: Alert) -> None:
         dm = self._target(alert.owner)
-        blocks = B.alert_blocks(alert)
+        blocks = B.alert_blocks(alert, self.lane)
         text = alert.text
         if dm:
             try:
@@ -81,7 +84,7 @@ class SlackNotifier:
         one DM per approver, because they were not.
         """
         text = f"{len(rows)} task(s) proposed from “{title}”"
-        card = B.proposals_card(meeting_id, title, rows, goal_names)
+        card = B.proposals_card(meeting_id, title, rows, goal_names, self.lane)
         if self.never_broadcast:
             if not self.approver_dms:
                 raise RuntimeError("confidential lane has no approvers to send the proposal card to")
