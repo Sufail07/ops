@@ -58,11 +58,60 @@ def _failed(result: dict) -> bool:
     return walk(result)
 
 
+def _notes_pending(rt, hours: WorkingHours, now: datetime) -> list[dict]:
+    """Meeting notes waiting to be read, across every lane. Consumed by the routine agent."""
+    from core.notion.sync import pending_meeting_notes
+    today = hours.local_today(now)
+    return [n for lane in rt.active_lanes().values() for n in pending_meeting_notes(lane, today)]
+
+
+def _notes_save(rt, hours: WorkingHours, now: datetime, path: str) -> dict:
+    """Store extractions the agent produced, after the same validation the gateway path uses.
+
+    The file is `[{"lane": ..., "meeting_id": ..., "tasks": [...]}, ...]`. Only the ids and the
+    tasks come from the agent; goals, people and the meeting date are re-read here, so a stale or
+    invented meeting_id simply finds no note and is reported rather than acted on.
+
+    Each note is saved independently: a malformed one does not discard the ones that parsed. The
+    exit code is non-zero if anything failed, and record_extraction's marker makes a retry of the
+    whole file safe -- notes already stored no longer appear as pending.
+    """
+    from core.extractor.extract import RawExtraction
+    from core.notion.sync import pending_meeting_notes, save_extraction
+
+    today = hours.local_today(now)
+    lanes = rt.active_lanes()
+    notes = {(n["lane"], n["meeting_id"]): n for lane in lanes.values()
+             for n in pending_meeting_notes(lane, today)}
+
+    entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(entries, dict):           # tolerate a single object
+        entries = [entries]
+    saved, errors = {}, {}
+    for i, e in enumerate(entries):
+        key = (e.get("lane", "team"), e.get("meeting_id"))
+        note = notes.get(key)
+        if note is None:
+            errors[str(key)] = "no pending note with that lane and meeting_id (already extracted?)"
+            continue
+        try:
+            raw = RawExtraction.model_validate({"tasks": e.get("tasks", [])})
+        except Exception as ex:  # noqa: BLE001  the agent reads this and corrects itself
+            errors[str(key)] = f"invalid extraction at entry {i}: {ex}"
+            continue
+        saved[str(key)] = save_extraction(lanes[note["lane"]], note, raw)
+    return {"saved": saved, "errors": errors}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--digest", action="store_true", help="send the morning digest")
     mode.add_argument("--sweep", action="store_true", help="redeliver the outbox only")
+    mode.add_argument("--notes-pending", action="store_true",
+                      help="print meeting notes waiting to be read (for the routine agent)")
+    mode.add_argument("--notes-save", metavar="FILE",
+                      help="store extractions the agent produced; non-zero exit on invalid output")
     ap.add_argument("--dry", action="store_true", help="with --digest: show what would be sent")
     ap.add_argument("-v", "--verbose", action="store_true", help="log what each step is doing")
     args = ap.parse_args(argv)
@@ -83,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
             result = _digest(rt, cfg, hours, now, args.dry)
         elif args.sweep:
             result = {n: services.sweep(ln.db, ln.notifier) for n, ln in rt.active_lanes().items()}
+        elif args.notes_pending:
+            result = _notes_pending(rt, hours, now)
+        elif args.notes_save:
+            result = _notes_save(rt, hours, now, args.notes_save)
         else:
             result = run_poll(rt, cfg, now)
     except Exception as e:  # noqa: BLE001  one bad run must exit cleanly, not dump a traceback at a cron
@@ -93,8 +146,13 @@ def main(argv: list[str] | None = None) -> int:
         for lane in rt.active_lanes().values():
             lane.db.close()
 
-    print(json.dumps(result, default=str, indent=2 if args.verbose else None), flush=True)
-    return 1 if _failed(result) else 0
+    # --notes-pending is read by an agent, so it is always pretty-printed.
+    indent = 2 if (args.verbose or args.notes_pending) else None
+    print(json.dumps(result, default=str, indent=indent), flush=True)
+    if isinstance(result, dict) and result.get("errors"):
+        print(f"{len(result['errors'])} extraction(s) rejected; see 'errors' above", file=sys.stderr)
+        return 1
+    return 1 if isinstance(result, dict) and _failed(result) else 0
 
 
 if __name__ == "__main__":

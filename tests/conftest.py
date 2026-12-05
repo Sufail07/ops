@@ -59,6 +59,19 @@ def _shared_db(test_db_url):
 @pytest.fixture()
 def db(_shared_db):
     with _shared_db.pool.connection() as c:  # one statement: tests must not pay a round trip per table
-        c.execute("TRUNCATE inbox, followups, proposals, risk_events, priority_snapshots, notion_writes, "
-                  "edges, tasks, goals, people, alert_outbox CASCADE")
+        # Every table the migrations create. `events` and `runs` were missing, so a
+        # 'meeting.extracted' marker written by one test made that meeting look already-extracted to
+        # the next -- which is why existing tests each use their own meeting ids. State surviving
+        # between tests is this fixture failing at its only job.
+        #
+        # `events` is append-only in production and a BEFORE TRUNCATE trigger enforces that
+        # (migrations/versions/0001_core_schema.py). The guard is lifted for this one statement and
+        # restored immediately: the trigger stays in force everywhere else, and this database is
+        # already disposable -- test_db_url drops the whole schema at session start.
+        c.execute("ALTER TABLE events DISABLE TRIGGER events_no_truncate")
+        try:
+            c.execute("TRUNCATE inbox, followups, proposals, risk_events, priority_snapshots, notion_writes, "
+                      "edges, tasks, goals, people, alert_outbox, events, runs CASCADE")
+        finally:
+            c.execute("ALTER TABLE events ENABLE TRIGGER events_no_truncate")
     return _shared_db
