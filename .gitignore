@@ -13,3 +13,4 @@ demo/state.json
 demo/out/
 graphify-out/
 *.code-workspace
+*.egg-info/
