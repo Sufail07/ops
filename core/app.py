@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from core import jobs, services
 from core.followups.hours import WorkingHours
 from core.graph.engine import TaskGraph
+from core.lane import TEAM
 from core.priority.engine import prioritise
 from core.queue import app as queue_app
 from core.runtime import Runtime, get_runtime, set_runtime
@@ -176,11 +177,25 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
 
     @api.post("/admin/slack/link", dependencies=[Depends(require_admin)])
     async def slack_link() -> dict:
+        """Link Slack accounts in every lane.
+
+        The team lane sweeps the whole workspace. A confidential lane is restricted to its own
+        approver list: its people table feeds both who may act and who receives a digest, so a
+        workspace-wide sweep there would create rows for people who must never see founder work.
+        """
         from core.slack.linking import link_slack_users
         rt = get_runtime()
         if rt.slack is None:
             raise HTTPException(503, "Slack is not configured")
-        return await to_thread.run_sync(link_slack_users, rt.db, rt.slack.client)
+
+        def run() -> dict:
+            out = {}
+            for name, lane in rt.active_lanes().items():
+                out[name] = link_slack_users(lane.db, rt.slack.client,
+                                             only=lane.approvers if lane.confidential else None)
+            return out
+        res = await to_thread.run_sync(run)
+        return {**res.get(TEAM, {}), "lanes": res}   # team counts stay at the top level, as before
 
     @api.post("/admin/poll", dependencies=[Depends(require_admin)])
     async def poll_now() -> dict:

@@ -9,7 +9,7 @@ of them own nothing, so a workspace-wide send would be a daily empty message for
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Sequence
+from typing import Any, Collection, Iterable, Sequence
 
 from core.alerts.format import Alert, AlertItem, _d  # _d: shared "6 Dec" / "no date" day formatter
 from core.followups.rules import resolve_recipient
@@ -104,24 +104,37 @@ def _approval_lines(unconfirmed: Iterable[dict[str, Any]]) -> list[str]:
 
 def build_digests(graph: TaskGraph, analysis: Analysis, items: Sequence[PriorityItem], people: Sequence[Person],
                   unconfirmed: Iterable[dict[str, Any]] = (), *, max_tasks: int = MAX_TASKS,
-                  escalate: bool = True) -> list[Alert]:
+                  escalate: bool = True, only: Collection[str] | None = None) -> list[Alert]:
     """One Alert per recipient. kind='digest', and task_ids is deliberately empty — see below.
 
-    escalate=False is for confidential lanes (core/lane.py): an owner with no Slack account gets no
-    digest at all rather than having their list forwarded to a backup or a lead. Forwarding is the
-    right answer for team work and precisely the wrong one for founder work, where the fallback
-    recipient is chosen by is_lead and may be nobody's idea of an authorised reader.
+    Two switches exist for confidential lanes (core/lane.py), and both are about who may *read* a
+    digest rather than what goes in one:
+
+    escalate=False — an owner with no Slack account gets no digest at all, rather than having their
+    list forwarded to a backup or a lead. Forwarding is right for team work and precisely wrong for
+    founder work, where the fallback reader is chosen by is_lead.
+
+    only=<slack ids> — restricts recipients to that set. Without it the roll-up below goes to every
+    person flagged is_lead in this lane's people table, which in the founder lane is whoever
+    happens to carry the flag rather than whoever is a founder.
     """
     by_owner: dict[str, list[PriorityItem]] = {}
     for i in items:                       # items arrive in rank order, so each person's list is too
         if i.owner:
             by_owner.setdefault(i.owner, []).append(i)
 
+    if only is not None:
+        # Names allowed to receive anything in this lane. Checked at the point of delivery below as
+        # well, so a task owned by somebody outside the set still cannot produce a message for them.
+        allowed = {p.name for p in people if p.slack_user_id in only}
+        people = [p for p in people if p.name in allowed]
     leads = {p.name for p in people if p.is_lead}
     approvals = _approval_lines(unconfirmed)
 
     alerts: list[Alert] = []
     for name in sorted(set(by_owner) | leads):
+        if only is not None and name not in allowed:
+            continue
         mine = by_owner.get(name, [])
 
         extras: list[AlertItem] = []

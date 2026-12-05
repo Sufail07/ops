@@ -41,12 +41,11 @@ def _digest(rt, cfg, hours: WorkingHours, now: datetime, dry: bool) -> dict:
         return {"skipped": "not a working day", "day": today.isoformat()}
     out = {}
     for name, lane in rt.active_lanes().items():
-        if dry:
-            # escalate matches the real send, so the preview shows the same recipients it would use.
-            out[name] = services.preview_daily_digest(lane.db, today, escalate=not lane.confidential)
-        else:
-            out[name] = services.run_daily_digest(lane.db, lane.notifier, today, hours,
-                                                  escalate=not lane.confidential)
+        # escalate and only match the real send, so a preview shows the same recipients it would use.
+        limits = {"escalate": not lane.confidential,
+                  "only": lane.approvers if lane.confidential else None}
+        out[name] = (services.preview_daily_digest(lane.db, today, **limits) if dry
+                     else services.run_daily_digest(lane.db, lane.notifier, today, hours, **limits))
     return out
 
 

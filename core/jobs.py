@@ -66,7 +66,9 @@ def daily_plan_cron(timestamp: int) -> dict:
     today = hours.local_today(datetime.now(timezone.utc))
     if not hours.is_working_day(today):
         return {"skipped": "not a working day", "day": today.isoformat()}
-    return {n: services.run_daily_digest(ln.db, ln.notifier, today, hours, escalate=not ln.confidential)
+    return {n: services.run_daily_digest(ln.db, ln.notifier, today, hours,
+                                         escalate=not ln.confidential,
+                                         only=ln.approvers if ln.confidential else None)
             for n, ln in rt.active_lanes().items()}
 
 

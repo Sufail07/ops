@@ -180,6 +180,31 @@ def test_an_unlinked_founder_owner_gets_no_digest_rather_than_a_forwarded_one():
     assert "Neeraj" not in {a.owner for a in confidential}
 
 
+def test_only_founders_receive_a_founder_digest_even_if_someone_else_is_a_lead():
+    """The roll-up goes to everyone flagged is_lead. In the founder database that flag belongs to
+    whoever happens to carry it, which is not the same question as who is a founder."""
+    from core.digest import build_digests
+    from core.graph.engine import TaskGraph
+    from core.models import Goal, Task
+    from core.priority.engine import prioritise
+
+    goal = Goal("g1", "Fundraise", 5, date(2027, 1, 10))
+    tasks = [Task("f1", "Review compensation bands", "Neeraj", date(2026, 11, 20), 2, goal_id="g1"),
+             Task("f2", "Draft the term sheet", "Asha", date(2026, 11, 25), 3, goal_id="g1")]
+    people = [NEERAJ, ASHA]          # Asha is a lead here, but not a founder
+    g = TaskGraph(tasks, [goal])
+    analysis = g.analyze(TODAY)
+    items = prioritise(g, analysis, TODAY)
+
+    unrestricted = build_digests(g, analysis, items, people)
+    assert "Asha" in {a.owner for a in unrestricted}            # today's team behaviour
+
+    restricted = build_digests(g, analysis, items, people, escalate=False, only={"U-FOUNDER"})
+    assert {a.owner for a in restricted} == {"Neeraj"}
+    # and nothing about Asha's own task leaks into the one digest that is sent
+    assert all("term sheet" not in a.text for a in restricted)
+
+
 # ----- lane resolution ---------------------------------------------------------------------------
 def test_a_task_is_resolved_to_the_lane_whose_database_holds_it(db):
     """A button carries only a page id. The lane has to be recovered by looking, because it decides
@@ -200,3 +225,78 @@ def test_acting_on_an_unknown_task_reports_it_missing_rather_than_guessing_a_lan
     assert A.mark_done(rt, "U-RAHUL", "ghost").ok is False
     assert A.confirm_on_track(rt, "U-RAHUL", "ghost").ok is False
     assert A.slip_precheck(rt, "U-RAHUL", "ghost").ok is False
+
+
+# ----- a whole poll, both lanes ------------------------------------------------------------------
+class QueryableNotion(FakeNotion):
+    """FakeNotion with per-data-source contents, so each lane sees only its own pages."""
+
+    def __init__(self, ds: dict, texts: dict | None = None):
+        super().__init__()
+        self.ds, self.texts = ds, texts or {}
+
+    def query_all(self, ds, filter=None):
+        if ds not in self.ds:
+            raise AssertionError(f"this lane's key reached data source {ds!r}, which is not its own")
+        return self.ds[ds]
+
+    def list_users(self):
+        return []
+
+    def page_text(self, pid):
+        return self.texts[pid]
+
+
+def test_a_full_poll_keeps_a_founder_meeting_inside_the_founder_lane(db, monkeypatch):
+    """The wiring test behind the design: run the real poll over two lanes and check that nothing
+    from the founder meeting appears in the team lane's Slack output.
+
+    Note what this does and does not prove. In production the two lanes hold *different Postgres
+    databases*, so cross-contamination there is impossible by construction and there is nothing for
+    a test to assert. What code can still get wrong is the routing -- which Notion data source is
+    read, which notifier is handed the card, whether a channel is used as a fallback -- and that is
+    what is exercised here.
+    """
+    import json
+    from types import SimpleNamespace
+
+    from core.gateway import Gateway, Routing
+    from core.poll import run_poll
+
+    def gateway(owner):
+        reply = json.dumps({"tasks": [{"id": "t1", "title": f"{owner}'s action", "owner_name": owner,
+                                       "due_date": "2026-12-20", "confidence": 0.9}]})
+        return Gateway(Routing("t", {"T2": ["p/a"]}, {"extract_tasks": {"tiers": ["T2"]}}),
+                       lambda model, **kw: SimpleNamespace(
+                           choices=[SimpleNamespace(message=SimpleNamespace(content=reply))],
+                           usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1)))
+
+    meeting = [{"id": "mtg-founder-1", "created_time": "2026-11-30T00:00:00Z", "properties": {
+        "Meeting name": {"title": [{"plain_text": "Founder sync"}]},
+        "Date": {"date": {"start": "2026-11-30"}}}}]
+    secret = "Neeraj will finalise the compensation bands by 20 December."
+
+    # Both lanes share one Database here; production gives them two. One consequence to be aware of
+    # before trusting this test further than it goes: services.sweep is per lane but reads whatever
+    # outbox its Database holds, so with a shared one the team sweep could pick up a founder card if
+    # the lanes ran in the other order. That cannot happen with two databases, and it is why the
+    # separation is a connection string rather than a filter.
+    team_n, founder_n = MemoryNotifier(), MemoryNotifier()
+    team = Lane(TEAM, db, QueryableNotion({"P": [], "T": [], "M": []}), team_n, "T", "P", "M")
+    founder = Lane(FOUNDER, db, QueryableNotion({"FP": [], "FT": [], "FM": meeting},
+                                                {"mtg-founder-1": secret}),
+                   founder_n, "FT", "FP", "FM", frozenset({"U-FOUNDER"}))
+    rt = Runtime(db, team_n, lanes={TEAM: team, FOUNDER: founder})
+    rt.gateway = gateway("Neeraj")
+
+    out = run_poll(rt, CFG)
+    assert "error" not in out["lanes"][TEAM] and "error" not in out["lanes"][FOUNDER]
+
+    # The founder meeting produced a proposal, and its approval card went to the founder lane only.
+    assert out["lanes"][FOUNDER]["proposals"] == 1 and out["lanes"][TEAM]["proposals"] == 0
+    assert [mid for mid, _, _ in founder_n.proposal_cards] == ["mtg-founder-1"]
+    assert team_n.proposal_cards == []
+
+    # Nothing the founder said reaches anything the team lane would send.
+    team_text = " ".join(a.text for a in team_n.sent) + json.dumps(team_n.proposal_cards, default=str)
+    assert "compensation" not in team_text.lower() and "Neeraj" not in team_text
