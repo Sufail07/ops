@@ -103,8 +103,15 @@ def _approval_lines(unconfirmed: Iterable[dict[str, Any]]) -> list[str]:
 
 
 def build_digests(graph: TaskGraph, analysis: Analysis, items: Sequence[PriorityItem], people: Sequence[Person],
-                  unconfirmed: Iterable[dict[str, Any]] = (), *, max_tasks: int = MAX_TASKS) -> list[Alert]:
-    """One Alert per recipient. kind='digest', and task_ids is deliberately empty — see below."""
+                  unconfirmed: Iterable[dict[str, Any]] = (), *, max_tasks: int = MAX_TASKS,
+                  escalate: bool = True) -> list[Alert]:
+    """One Alert per recipient. kind='digest', and task_ids is deliberately empty — see below.
+
+    escalate=False is for confidential lanes (core/lane.py): an owner with no Slack account gets no
+    digest at all rather than having their list forwarded to a backup or a lead. Forwarding is the
+    right answer for team work and precisely the wrong one for founder work, where the fallback
+    recipient is chosen by is_lead and may be nobody's idea of an authorised reader.
+    """
     by_owner: dict[str, list[PriorityItem]] = {}
     for i in items:                       # items arrive in rank order, so each person's list is too
         if i.owner:
@@ -149,6 +156,8 @@ def build_digests(graph: TaskGraph, analysis: Analysis, items: Sequence[Priority
         recipient = name
         who = match_person(name, people)          # same name-then-alias rule the notifier delivers by
         if not (who and who.slack_user_id):
+            if not escalate:
+                continue                          # confidential: no reader beats the wrong reader
             alt = resolve_recipient("backup", name, list(people))
             if alt and alt != name:
                 recipient = alt

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
@@ -19,13 +19,19 @@ log = logging.getLogger("ops.slack")
 
 class SlackNotifier:
     def __init__(self, db: Database, bot_token: str, alerts_channel: str | None, client: Any | None = None,
-                 people_ttl: float = 60.0):
+                 people_ttl: float = 60.0, *, never_broadcast: bool = False,
+                 approver_dms: Sequence[str] = ()):
         self.db = db
         # The morning digest posts a DM per person in one loop, which is the first thing here to hit a
         # 429. The handler honours Retry-After; the outbox back-off is the backstop behind it.
         self.client = client or WebClient(token=bot_token,
                                           retry_handlers=[RateLimitErrorRetryHandler(max_retry_count=2)])
         self.channel = alerts_channel
+        # Confidential lanes (core/lane.py) set these. never_broadcast makes an undeliverable message
+        # a dropped message rather than one posted somewhere shared; approver_dms is where proposal
+        # cards go instead of to a channel.
+        self.never_broadcast = never_broadcast
+        self.approver_dms = tuple(approver_dms)
         self._ttl = people_ttl
         self._people: list = []
         self._people_at = 0.0
@@ -52,15 +58,36 @@ class SlackNotifier:
                 self.post(dm, text, blocks)
                 return
             except SlackApiError as e:
+                if self.never_broadcast:
+                    raise
                 log.warning("DM to %s failed (%s); falling back to the alerts channel", alert.owner, e.response.get("error"))
+        if self.never_broadcast:
+            # Deliberately not an error: a confidential alert with nowhere private to go is dropped.
+            # Posting it to a shared channel is the one outcome this lane exists to prevent, and
+            # raising would only have the outbox retry it forever. It surfaces in the founders'
+            # own digest instead.
+            log.error("confidential alert for %s has no linked Slack account; dropped, not broadcast",
+                      alert.owner)
+            return
         if not self.channel:
             raise RuntimeError("Slack alerts channel not configured (SLACK_ALERTS_CHANNEL) and no DM possible")
         prefix = f"*For {B.esc(alert.owner)}* (no Slack account linked)\n" if alert.owner else ""
         self.post(self.channel, text, ([B.section(prefix)] if prefix else []) + blocks)
 
     def send_proposals(self, meeting_id: str, title: str, rows: list[dict], goal_names: dict[str, str]) -> None:
-        """Approval card for tasks extracted from a meeting. Goes to the alerts channel (the whole team was there)."""
+        """Approval card for tasks extracted from a meeting.
+
+        Team lane: the alerts channel, because the whole team was in the meeting. Confidential lane:
+        one DM per approver, because they were not.
+        """
+        text = f"{len(rows)} task(s) proposed from “{title}”"
+        card = B.proposals_card(meeting_id, title, rows, goal_names)
+        if self.never_broadcast:
+            if not self.approver_dms:
+                raise RuntimeError("confidential lane has no approvers to send the proposal card to")
+            for uid in self.approver_dms:
+                self.post(uid, text, card)
+            return
         if not self.channel:
             raise RuntimeError("Slack alerts channel not configured (SLACK_ALERTS_CHANNEL)")
-        self.post(self.channel, f"{len(rows)} task(s) proposed from “{title}”",
-                  B.proposals_card(meeting_id, title, rows, goal_names))
+        self.post(self.channel, text, card)

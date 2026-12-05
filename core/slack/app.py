@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from core.followups.hours import WorkingHours
+from core.lane import TEAM, Lane
 from core.runtime import Runtime
 from core.settings import Settings
 from core.slack import actions as A
@@ -34,15 +35,22 @@ def _ephemeral(client: Any, body: dict, text: str) -> None:
         client.chat_postMessage(channel=body["user"]["id"], text=text)
 
 
-def sync_in_background(rt: Runtime, cfg: Settings) -> threading.Thread:
+def sync_in_background(rt: Runtime, cfg: Settings, lane: Lane | None = None) -> threading.Thread:
     """After a change we wrote to Notion, pull it back now so downstream alerts go out in seconds, not at the
-    next 5-minute poll. Guarded by the same advisory lock as the poll, so the two can never double-alert."""
+    next 5-minute poll. Guarded by the same advisory lock as the poll, so the two can never double-alert.
+
+    Syncs only the lane the change was made in: a founder approval must not trigger a team sync.
+    """
+    lane = lane or rt.team
+
     def run() -> None:
         from core.notion import sync
         try:
-            with rt.db.try_lock("notion_sync") as got:
-                if got and rt.notion:
-                    sync.sync_notion(rt.db, rt.notifier, rt.notion, cfg, _today(cfg))
+            if lane is None:
+                return
+            with lane.db.try_lock(f"notion_sync:{lane.name}") as got:
+                if got:
+                    sync.sync_notion(lane, _today(cfg))
         except Exception:  # noqa: BLE001
             log.exception("background sync failed; the 5-minute poll will retry")
     t = threading.Thread(target=run, daemon=True, name="ops-sync-now")
@@ -66,7 +74,7 @@ def handle_task_button(rt: Runtime, cfg: Settings, kind: str, body: dict, client
     client.chat_update(channel=body["channel"]["id"], ts=msg["ts"], text=msg.get("text", ""),
                        blocks=B.replace_task_actions(msg["blocks"], task_id, res.text))
     if kind == "done":
-        sync_in_background(rt, cfg)
+        sync_in_background(rt, cfg, rt.lane_for(res.data.get("lane")))
 
 
 def handle_slip_submit(rt: Runtime, cfg: Settings, body: dict, client: Any) -> None:
@@ -78,12 +86,18 @@ def handle_slip_submit(rt: Runtime, cfg: Settings, body: dict, client: Any) -> N
     if not res.ok:
         client.chat_postMessage(channel=uid, text=res.text)
         return
-    client.chat_postMessage(channel=uid, text=f"✅ {res.text} A lead will review it.")
     d = res.data
+    lane = rt.lane_for(d.get("lane")) or rt.active_lanes()[TEAM]
+    client.chat_postMessage(channel=uid, text=f"✅ {res.text} "
+                            + ("A founder will review it." if lane.confidential else "A lead will review it."))
     card = B.date_change_card(d["meeting_id"], d["local_id"], d["payload"], d["preview"])
-    people = rt.db.load_people()
-    leads = [p.slack_user_id for p in people if p.is_lead and p.slack_user_id]
-    for target in (leads or [cfg.slack_alerts_channel]):
+    if lane.confidential:
+        # Founder work: only the named approvers, and never the shared channel as a fallback.
+        targets: list[str | None] = list(lane.approvers)
+    else:
+        leads = [p.slack_user_id for p in lane.db.load_people() if p.is_lead and p.slack_user_id]
+        targets = leads or [cfg.slack_alerts_channel]
+    for target in targets:
         if target:
             client.chat_postMessage(channel=target, text=f"Date change requested for “{d['payload']['title']}”", blocks=card)
 
@@ -94,13 +108,15 @@ def handle_date_change_button(rt: Runtime, cfg: Settings, approve: bool, body: d
     res = A.decide_date_change(rt, uid, meeting_id, local_id, approve)
     if not res.ok:
         return _ephemeral(client, body, res.text)
-    row = rt.db.get_proposal(meeting_id, local_id)
+    lane = rt.lane_for(res.data.get("lane")) or rt.active_lanes()[TEAM]
+    row = lane.db.get_proposal(meeting_id, local_id)
     msg = body["message"]
     client.chat_update(channel=body["channel"]["id"], ts=msg["ts"], text=msg.get("text", ""),
                        blocks=B.date_change_card(meeting_id, local_id, row["payload"], [], res.data["status"],
                                                  res.data["decided_by"]))
     if approve:
-        sync_in_background(rt, cfg)  # downstream owners hear about it now, not in 5 minutes
+        # downstream owners hear about it now, not in 5 minutes -- in that task's lane only
+        sync_in_background(rt, cfg, rt.lane_for(res.data.get("lane")))
 
 
 def handle_proposal_button(rt: Runtime, cfg: Settings, approve: bool, scope: str, body: dict, client: Any) -> None:
@@ -113,15 +129,16 @@ def handle_proposal_button(rt: Runtime, cfg: Settings, approve: bool, scope: str
     res = A.decide_meeting_proposals(rt, cfg, uid, meeting_id, local_ids, approve)
     if not res.ok:
         return _ephemeral(client, body, res.text)
+    lane = rt.lane_for(res.data.get("lane")) or rt.active_lanes()[TEAM]
     msg = body["message"]
     m = re.search(r"“(.+?)”", msg["blocks"][0]["text"]["text"])
-    goals = {g.id: g.name for g in rt.db.load_graph_inputs()[1]}
+    goals = {g.id: g.name for g in lane.db.load_graph_inputs()[1]}
     client.chat_update(channel=body["channel"]["id"], ts=msg["ts"], text=msg.get("text", ""),
                        blocks=B.proposals_card(meeting_id, m.group(1) if m else "meeting",
-                                               rt.db.get_proposals(meeting_id), goals))
+                                               lane.db.get_proposals(meeting_id), goals))
     _ephemeral(client, body, res.text)
     if approve:
-        sync_in_background(rt, cfg)
+        sync_in_background(rt, cfg, lane)
 
 
 def handle_command(rt: Runtime, cfg: Settings, command: dict) -> str:

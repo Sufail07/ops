@@ -14,12 +14,11 @@ from core import services
 from core.db import Database
 from core.extractor.extract import extract_proposals
 from core.graph.engine import CycleError, TaskGraph
+from core.lane import Lane
 from core.models import Task
-from core.notifier import Notifier
 from core.notion import mapping as m
 from core.notion.client import NotionClient
 from core.priority.engine import prioritise
-from core.settings import Settings
 
 
 @dataclass
@@ -37,11 +36,13 @@ class SyncResult:
 log = logging.getLogger("ops.sync")
 
 
-def sync_notion(db: Database, notifier: Notifier, notion: NotionClient, cfg: Settings, today: date,
-                *, writeback: bool = True) -> SyncResult:
+def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResult:
+    """Pull one lane's Notion databases into that lane's cache. Lanes never see each other's rows:
+    the data sources and the Database both come from the lane (core/lane.py)."""
+    db, notifier, notion = lane.db, lane.notifier, lane.notion
     res = SyncResult()
-    goal_pages = notion.query_all(cfg.notion_projects_ds)
-    task_pages = notion.query_all(cfg.notion_tasks_ds)
+    goal_pages = notion.query_all(lane.projects_ds)
+    task_pages = notion.query_all(lane.tasks_ds)
 
     goals = [g for p in goal_pages if (g := m.map_goal(p, res.warnings))]
     goal_ids = {g.id for g in goals}
@@ -130,11 +131,17 @@ def _write_back(db: Database, notion: NotionClient, tasks: list[Task], goals: li
     return len(done)
 
 
-def extract_new_meetings(db: Database, notion: NotionClient, gateway: Any, cfg: Settings, today: date,
-                         lookback_days: int = 14, notifier: Notifier | None = None) -> int:
-    """Run the extractor once per recent meeting note. Stores PROPOSALS only; a person approves later."""
+def extract_new_meetings(lane: Lane, gateway: Any, today: date, lookback_days: int = 14,
+                         *, send_cards: bool = True) -> int:
+    """Run the extractor once per recent meeting note. Stores PROPOSALS only; a person approves later.
+
+    Confidential lanes read their own Meeting Notes database with their own key, and the resulting
+    card goes to that lane's approvers rather than to any channel (core/slack/notifier.py).
+    """
+    db, notion = lane.db, lane.notion
+    notifier = lane.notifier if send_cards else None
     since = (today - timedelta(days=lookback_days)).isoformat()
-    pages = notion.query_all(cfg.notion_meetings_ds, {"property": "Date", "date": {"on_or_after": since}})
+    pages = notion.query_all(lane.meetings_ds, {"property": "Date", "date": {"on_or_after": since}})
     goals, people_rows, extracted = db.load_extraction_state()
     people = {p.name: list(p.aliases) for p in people_rows}
     created = 0

@@ -158,12 +158,11 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
     async def sync_now(writeback: bool = True) -> dict:
         from core.notion import sync
         rt = get_runtime()
-        if rt.notion is None:
+        if (lane := rt.team) is None:
             raise HTTPException(503, "Notion is not configured (NOTION_PAT)")
         today = WorkingHours.from_settings(cfg).local_today(datetime.now(timezone.utc))
-        res = await to_thread.run_sync(lambda: sync.sync_notion(rt.db, rt.notifier, rt.notion, cfg, today,
-                                                                 writeback=writeback))
-        return vars(res)
+        res = await to_thread.run_sync(lambda: sync.sync_notion(lane, today, writeback=writeback))
+        return vars(res)   # the founder lane is deliberately not syncable from here; use /admin/poll
 
     @api.post("/admin/slack/test", dependencies=[Depends(require_admin)])
     async def slack_test() -> dict:
@@ -187,7 +186,7 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
     async def poll_now() -> dict:
         from core.poll import run_poll
         rt = get_runtime()
-        if rt.notion is None:
+        if not rt.lanes:
             raise HTTPException(503, "Notion is not configured (NOTION_PAT)")
         return await to_thread.run_sync(run_poll, rt, cfg)
 

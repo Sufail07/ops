@@ -128,7 +128,7 @@ def run_daily_plan(db: Database, today: date, params: PriorityParams = PriorityP
 
 
 def _digest_alerts(db: Database, today: date, params: PriorityParams, risk: RiskParams,
-                   *, store: bool = True) -> list[Alert]:
+                   *, store: bool = True, escalate: bool = True) -> list[Alert]:
     """Rank today's work and build one message per person. Nothing is sent here."""
     tasks, goals, previous = db.load_daily_state(today)
     graph = TaskGraph(tasks, goals)
@@ -136,17 +136,19 @@ def _digest_alerts(db: Database, today: date, params: PriorityParams, risk: Risk
     items = prioritise(graph, analysis, today, params, previous)
     if store:
         db.save_priority_snapshot(today, items)
-    return build_digests(graph, analysis, items, db.load_people(), db.unconfirmed_proposals())
+    return build_digests(graph, analysis, items, db.load_people(), db.unconfirmed_proposals(),
+                         escalate=escalate)
 
 
 def run_daily_digest(db: Database, notifier: Notifier, today: date, hours: WorkingHours,
-                     params: PriorityParams = PriorityParams(), risk: RiskParams = RiskParams()) -> dict:
+                     params: PriorityParams = PriorityParams(), risk: RiskParams = RiskParams(),
+                     *, escalate: bool = True) -> dict:
     """The 09:00 message: each person's own ranked list, in a DM.
 
     Queued through the outbox rather than posted directly, so a Slack outage at nine means a late
     digest, not a missing one. Anyone already queued today is skipped, which makes a job retry safe.
     """
-    alerts = _digest_alerts(db, today, params, risk)
+    alerts = _digest_alerts(db, today, params, risk, escalate=escalate)
     already = db.digest_recipients_since(hours.day_start(today))
     fresh = [a for a in alerts if a.owner not in already]
     ids = db.enqueue_alerts(fresh) if fresh else []
@@ -155,9 +157,9 @@ def run_daily_digest(db: Database, notifier: Notifier, today: date, hours: Worki
 
 
 def preview_daily_digest(db: Database, today: date, params: PriorityParams = PriorityParams(),
-                         risk: RiskParams = RiskParams()) -> dict:
+                         risk: RiskParams = RiskParams(), *, escalate: bool = True) -> dict:
     """What run_daily_digest would send, without sending it or touching the snapshot."""
-    alerts = _digest_alerts(db, today, params, risk, store=False)
+    alerts = _digest_alerts(db, today, params, risk, store=False, escalate=escalate)
     return {"recipients": len(alerts),
             "digests": [{"to": a.owner, "severity": a.severity, "text": a.text,
                          "items": [{"task_id": i.task_id, "text": i.text, "actions": list(i.actions)}

@@ -49,20 +49,25 @@ from core.settings import get_settings  # noqa: E402
 @app.task(name="followup_tick", queueing_lock="followup_tick", retry=RETRY)
 def followup_tick(timestamp: int) -> dict:
     rt = get_runtime()
-    return services.followup_tick(rt.db, rt.notifier, datetime.now(timezone.utc),
-                                  WorkingHours.from_settings(get_settings()))
+    now, hours = datetime.now(timezone.utc), WorkingHours.from_settings(get_settings())
+    return {n: services.followup_tick(ln.db, ln.notifier, now, hours) for n, ln in rt.active_lanes().items()}
 
 
 @app.periodic(cron="30 3 * * *")  # 09:00 IST
 @app.task(name="daily_plan_cron", queueing_lock="daily_plan_cron", retry=RETRY)
 def daily_plan_cron(timestamp: int) -> dict:
-    """Rank the day's work and DM each person their own list. Weekends and holidays are skipped."""
+    """Rank the day's work and DM each person their own list. Weekends and holidays are skipped.
+
+    Run per lane: founders get a digest of founder work, drawn from the founder database and sent
+    only to founders. The two never appear in the same message because they never share a Database.
+    """
     rt = get_runtime()
     hours = WorkingHours.from_settings(get_settings())
     today = hours.local_today(datetime.now(timezone.utc))
     if not hours.is_working_day(today):
         return {"skipped": "not a working day", "day": today.isoformat()}
-    return services.run_daily_digest(rt.db, rt.notifier, today, hours)
+    return {n: services.run_daily_digest(ln.db, ln.notifier, today, hours, escalate=not ln.confidential)
+            for n, ln in rt.active_lanes().items()}
 
 
 @app.task(name="process_inbox_event", retry=RETRY)
@@ -86,6 +91,10 @@ def reconcile_poll(timestamp: int) -> dict:
 @app.periodic(cron="* * * * *")
 @app.task(name="sweep_outbox", queueing_lock="sweep_outbox", retry=RETRY)
 def sweep_outbox(timestamp: int) -> dict:
-    """Every minute: resend any alert or approval card that was saved but never delivered."""
+    """Every minute: resend any alert or approval card that was saved but never delivered.
+
+    Every lane, not just the team one: each has its own alert_outbox, and an unswept outbox queues
+    forever with nothing draining it.
+    """
     rt = get_runtime()
-    return services.sweep(rt.db, rt.notifier)
+    return {n: services.sweep(ln.db, ln.notifier) for n, ln in rt.active_lanes().items()}

@@ -5,6 +5,7 @@ import pytest
 from core.models import Status
 from core.notifier import MemoryNotifier
 from core.notion import mapping as m
+from core.lane import team_lane
 from core.notion.sync import extract_new_meetings, sync_notion
 from core.settings import Settings
 
@@ -99,7 +100,7 @@ def test_own_writeback_is_not_a_human_update():
 def test_first_sync_is_a_quiet_baseline_and_writes_outputs(db):
     n, notion = MemoryNotifier(), FakeNotion()
     notion.ds["T"] = chain()
-    r = sync_notion(db, n, notion, CFG, TODAY)
+    r = sync_notion(team_lane(CFG, db, notion, n), TODAY)
     assert (r.tasks_seen, r.goals_seen, r.baseline, r.alerts) == (4, 1, True, 0) and n.sent == []
     assert r.writebacks == 5                                   # 4 tasks + 1 goal
     page, props = next(u for u in notion.updates if u[0] == "A")
@@ -112,19 +113,19 @@ def test_first_sync_is_a_quiet_baseline_and_writes_outputs(db):
 def test_second_sync_with_no_changes_does_nothing(db):
     n, notion = MemoryNotifier(), FakeNotion()
     notion.ds["T"] = chain()
-    sync_notion(db, n, notion, CFG, TODAY)
+    sync_notion(team_lane(CFG, db, notion, n), TODAY)
     notion.updates.clear()
-    r = sync_notion(db, n, notion, CFG, TODAY)
+    r = sync_notion(team_lane(CFG, db, notion, n), TODAY)
     assert (r.tasks_changed, r.alerts, r.writebacks, notion.updates) == (0, 0, 0, [])
 
 
 def test_person_moves_due_date_then_everyone_downstream_is_alerted_and_outputs_update(db):
     n, notion = MemoryNotifier(), FakeNotion()
     notion.ds["T"] = chain()
-    sync_notion(db, n, notion, CFG, TODAY)
+    sync_notion(team_lane(CFG, db, notion, n), TODAY)
     notion.updates.clear()
     notion.ds["T"][0] = task_page("A", "API spec", "Rahul", "2026-12-20", est=3, edited="2026-12-01T09:00:00.000Z")
-    r = sync_notion(db, n, notion, CFG, TODAY)
+    r = sync_notion(team_lane(CFG, db, notion, n), TODAY)
     assert r.tasks_changed == 1 and r.alerts == 4
     assert sorted(a.owner for a in n.sent) == ["Dev", "Meera", "Priya", "Rahul"]
     risks = {pid: p["Risk"]["select"]["name"] for pid, p in notion.updates if "Risk" in p}
@@ -136,10 +137,10 @@ def test_person_moves_due_date_then_everyone_downstream_is_alerted_and_outputs_u
 def test_deleted_page_and_status_done_handled(db):
     n, notion = MemoryNotifier(), FakeNotion()
     notion.ds["T"] = chain()
-    sync_notion(db, n, notion, CFG, TODAY)
+    sync_notion(team_lane(CFG, db, notion, n), TODAY)
     notion.ds["T"] = [notion.ds["T"][0], notion.ds["T"][1], task_page("C", "QA pass", "Priya", "2026-12-24", status="Done", deps=["B"], edited="2026-12-01T09:00:00.000Z")]
     notion.updates.clear()
-    r = sync_notion(db, n, notion, CFG, TODAY)
+    r = sync_notion(team_lane(CFG, db, notion, n), TODAY)
     assert r.tasks_removed == 1
     done = next(p for pid, p in notion.updates if pid == "C")
     assert done["Risk"] == {"select": None} and done["Ops priority"] == {"select": None}
@@ -150,7 +151,7 @@ def test_people_synced_without_clobbering_lead_settings(db):
     db.upsert_people([Person("u-Rahul", "Rahul", is_lead=True)])
     notion = FakeNotion()
     notion.ds["T"] = chain()
-    sync_notion(db, MemoryNotifier(), notion, CFG, TODAY)
+    sync_notion(team_lane(CFG, db, notion, MemoryNotifier()), TODAY)
     p = next(x for x in db.load_people() if x.id == "u-Rahul")
     assert p.is_lead is True
 
@@ -172,9 +173,9 @@ def test_meeting_extraction_runs_once_and_stores_proposals_only(db):
     notion.ds["T"] = chain()
     notion.ds["M"] = [{"id": "mtg1", "created_time": "2026-11-30T00:00:00Z", "properties": {"Date": {"date": {"start": "2026-11-30"}}}}]
     notion.texts["mtg1"] = "Rahul will write the API spec by 5 December for the Q1 launch goal."
-    sync_notion(db, MemoryNotifier(), notion, CFG, TODAY)
-    assert extract_new_meetings(db, notion, gw, CFG, TODAY) == 1
-    assert extract_new_meetings(db, notion, gw, CFG, TODAY) == 0 and len(calls) == 1   # once per meeting
+    sync_notion(team_lane(CFG, db, notion, MemoryNotifier()), TODAY)
+    assert extract_new_meetings(team_lane(CFG, db, notion, MemoryNotifier()), gw, TODAY, send_cards=False) == 1
+    assert extract_new_meetings(team_lane(CFG, db, notion, MemoryNotifier()), gw, TODAY, send_cards=False) == 0 and len(calls) == 1   # once per meeting
     with db.pool.connection() as c:
         row = c.execute("SELECT status, payload FROM proposals").fetchone()
         assert row["status"] == "Proposed" and row["payload"]["owner"] == "Rahul"
