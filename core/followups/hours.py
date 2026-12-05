@@ -31,6 +31,14 @@ class WorkingHours:
     def _working_day(self, d: date) -> bool:
         return d.weekday() in self.days and d not in self.holidays
 
+    def is_working_day(self, d: date) -> bool:
+        """A day the team works: used to skip the morning digest on weekends and holidays."""
+        return self._working_day(d)
+
+    def day_start(self, d: date) -> datetime:
+        """Local midnight on `d`, timezone-aware. Scopes 'has this already gone out today?'."""
+        return datetime.combine(d, time.min, self.tz)
+
     def is_open(self, now: datetime) -> bool:
         loc = now.astimezone(self.tz)
         return self._working_day(loc.date()) and self.start <= loc.time() < self.end

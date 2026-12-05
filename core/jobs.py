@@ -55,9 +55,14 @@ def followup_tick(timestamp: int) -> dict:
 
 @app.periodic(cron="30 3 * * *")  # 09:00 IST
 @app.task(name="daily_plan_cron", queueing_lock="daily_plan_cron", retry=RETRY)
-def daily_plan_cron(timestamp: int) -> int:
-    today = WorkingHours.from_settings(get_settings()).local_today(datetime.now(timezone.utc))
-    return len(services.run_daily_plan(get_runtime().db, today))
+def daily_plan_cron(timestamp: int) -> dict:
+    """Rank the day's work and DM each person their own list. Weekends and holidays are skipped."""
+    rt = get_runtime()
+    hours = WorkingHours.from_settings(get_settings())
+    today = hours.local_today(datetime.now(timezone.utc))
+    if not hours.is_working_day(today):
+        return {"skipped": "not a working day", "day": today.isoformat()}
+    return services.run_daily_digest(rt.db, rt.notifier, today, hours)
 
 
 @app.task(name="process_inbox_event", retry=RETRY)

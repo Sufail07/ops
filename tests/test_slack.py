@@ -118,6 +118,29 @@ def test_dm_to_linked_owner_else_channel(db):
     assert c.chat_postMessage.call_args.kwargs["channel"] == "C-ALERTS"
 
 
+def test_owner_is_matched_by_alias_and_regardless_of_case(db):
+    """Notion display names drift from Slack ones. An unmatched owner is not a no-op: their whole
+    list goes to their lead instead of to them, silently, every morning."""
+    db.upsert_people([Person("p-meera", "Meera Shah", ("Meera", "meera.s"), slack_user_id="U-MEERA")])
+    c = slack()
+    n = SlackNotifier(db, "xoxb", "C-ALERTS", c, people_ttl=0)
+    for owner in ("Meera Shah", "Meera", "meera.s", "MEERA SHAH", "mEeRa"):
+        c.reset_mock()
+        n.send(Alert(owner, "info", "h\nb", (), "system"))
+        assert c.chat_postMessage.call_args.kwargs["channel"] == "U-MEERA", owner
+    c.reset_mock()
+    n.send(Alert("Someone Else", "info", "h\nb", (), "system"))   # still no false positives
+    assert c.chat_postMessage.call_args.kwargs["channel"] == "C-ALERTS"
+
+
+def test_an_exact_name_beats_someone_elses_alias(db):
+    db.upsert_people([Person("p-1", "Sam", slack_user_id="U-SAM"),
+                      Person("p-2", "Samira", ("Sam",), slack_user_id="U-SAMIRA")])
+    c = slack()
+    SlackNotifier(db, "xoxb", "C-ALERTS", c, people_ttl=0).send(Alert("Sam", "info", "h\nb", (), "system"))
+    assert c.chat_postMessage.call_args.kwargs["channel"] == "U-SAM"
+
+
 def test_dm_failure_falls_back_to_channel_and_total_failure_raises(db):
     c = slack()
     err = SlackApiError("x", {"ok": False, "error": "cannot_dm_bot"})

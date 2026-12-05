@@ -134,7 +134,7 @@ Until someone is marked a lead, any linked person can approve (a bootstrap rule)
 | 5 min | `reconcile_poll`: sync Notion, alert on slips, write back Ops columns, extract new meeting notes (last 14 days), send due follow-ups |
 | 1 min | `sweep_outbox`: resend any alert or approval card that was saved but not delivered |
 | 15 min | `followup_tick` |
-| daily 09:00 IST | `daily_plan_cron`: priority snapshot |
+| daily 09:00 IST | `daily_plan_cron`: priority snapshot, then DM each owner their own ranked list (and each lead a team roll-up). Skipped on non-working days |
 
 **HTTP** (all `/admin/*` need `Authorization: Bearer $ADMIN_TOKEN`)
 
@@ -147,6 +147,7 @@ Until someone is marked a lead, any linked person can approve (a bootstrap rule)
 | `GET /admin/goals`, `GET /admin/tasks/{id}/why` | Goal health; why a task ranks where it does |
 | `GET /admin/outbox`, `POST /admin/sweep` | Alert queue health; resend now |
 | `POST /admin/followup-tick`, `POST /admin/snapshot` | Run follow-ups; load tasks directly (testing without Notion) |
+| `POST /admin/digest` | Send the morning digest now. `?dry=true` returns what would be sent, and sends nothing |
 | `POST /admin/slack/test`, `POST /admin/slack/link` | Post a test message; (re)link Slack users to people |
 
 ## Configuration beyond `.env`

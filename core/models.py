@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from typing import Iterable
 
 
 class Status(str, Enum):
@@ -43,3 +44,25 @@ class Person:
     backup_id: str | None = None
     slack_user_id: str | None = None
     email: str | None = None
+
+
+def match_person(name: str | None, people: Iterable[Person]) -> Person | None:
+    """The person a Notion owner name refers to: exact name first, then aliases, ignoring case.
+
+    Notion display names and Slack display names drift apart constantly ("Meera" against "Meera S."),
+    and an owner we fail to match is not a no-op: they silently escalate to their lead on every
+    digest, slip alert and follow-up. Everything that turns an owner name into a recipient goes
+    through here, so the digest's idea of "linked" and the notifier's idea of "who to DM" cannot
+    disagree.
+    """
+    if not name:
+        return None
+    want = name.casefold()
+    people = list(people)
+    for p in people:          # an exact name always beats somebody else's alias
+        if p.name.casefold() == want:
+            return p
+    for p in people:
+        if any(a.casefold() == want for a in p.aliases):
+            return p
+    return None

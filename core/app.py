@@ -200,6 +200,16 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
         rt = get_runtime()
         return await to_thread.run_sync(services.sweep, rt.db, rt.notifier, 0)
 
+    @api.post("/admin/digest", dependencies=[Depends(require_admin)])
+    async def digest_now(dry: bool = False) -> dict:
+        """Run the morning digest now. dry=true returns what would be sent, and sends nothing."""
+        rt = get_runtime()
+        hours = WorkingHours.from_settings(cfg)
+        today = hours.local_today(datetime.now(timezone.utc))
+        if dry:
+            return await to_thread.run_sync(services.preview_daily_digest, rt.db, today)
+        return await to_thread.run_sync(services.run_daily_digest, rt.db, rt.notifier, today, hours)
+
     @api.post("/admin/followup-tick", dependencies=[Depends(require_admin)])
     async def tick() -> dict:
         rt = get_runtime()

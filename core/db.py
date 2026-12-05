@@ -195,6 +195,15 @@ class Database:
         if stmts:
             self._write_batch(stmts)
 
+    def digest_recipients_since(self, since: datetime) -> set[str]:
+        """Who already has a morning digest queued since `since` (local midnight).
+
+        One digest per person per day even if the job is retried: alert_outbox has no dedupe key, so
+        this read stands in for one. `kind` is free text, so no migration is needed for 'digest'."""
+        return {r["owner"] for r in
+                self._exec("SELECT DISTINCT owner FROM alert_outbox WHERE kind = 'digest' AND created_at >= %s",
+                           (since,)) if r["owner"]}
+
     def outbox_stats(self) -> dict[str, Any]:
         r = self._exec("""SELECT count(*) FILTER (WHERE sent_at IS NULL AND created_at > now() - make_interval(secs => %s)) AS pending,
                                  count(*) FILTER (WHERE sent_at IS NULL AND created_at <= now() - make_interval(secs => %s)) AS expired,

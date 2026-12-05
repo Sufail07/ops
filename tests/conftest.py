@@ -1,9 +1,16 @@
+import asyncio
 import os
+import sys
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+
+if sys.platform == "win32":
+    # psycopg refuses Windows' default ProactorEventLoop, which the Procrastinate schema step below
+    # runs on. No effect on Linux, where CI and the service run.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from core.db import Database
 from core.settings import get_settings

@@ -7,9 +7,11 @@ from typing import Any
 
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
+from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 
 from core.alerts.format import Alert
 from core.db import Database
+from core.models import match_person
 from core.slack import blocks as B
 
 log = logging.getLogger("ops.slack")
@@ -19,7 +21,10 @@ class SlackNotifier:
     def __init__(self, db: Database, bot_token: str, alerts_channel: str | None, client: Any | None = None,
                  people_ttl: float = 60.0):
         self.db = db
-        self.client = client or WebClient(token=bot_token)
+        # The morning digest posts a DM per person in one loop, which is the first thing here to hit a
+        # 429. The handler honours Retry-After; the outbox back-off is the backstop behind it.
+        self.client = client or WebClient(token=bot_token,
+                                          retry_handlers=[RateLimitErrorRetryHandler(max_retry_count=2)])
         self.channel = alerts_channel
         self._ttl = people_ttl
         self._people: list = []
@@ -32,12 +37,8 @@ class SlackNotifier:
 
     def _target(self, owner: str | None) -> str | None:
         """Slack user id (DM) for a named owner, else None (use the channel)."""
-        if not owner:
-            return None
-        for p in self._people_list():
-            if p.name == owner and p.slack_user_id:
-                return p.slack_user_id
-        return None
+        p = match_person(owner, self._people_list())
+        return p.slack_user_id if p else None
 
     def post(self, channel: str, text: str, blocks: list[dict]) -> dict:
         return self.client.chat_postMessage(channel=channel, text=text[:3000], blocks=blocks)
