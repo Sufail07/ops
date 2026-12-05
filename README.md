@@ -185,6 +185,23 @@ Run the second one before any real founder meeting is recorded, and again whenev
 connections change. It fails loudly if the team key can reach founder data, if the founder key
 cannot reach it, or if both lanes point at the same database.
 
+## Running it without a server
+
+`scripts/tick.py` does one scheduled job and exits, so Ops Brain can run from GitHub Actions, a
+Claude cloud task or any cron, with nothing of ours hosted:
+
+```bash
+python scripts/tick.py            # sync, alert, extract, follow-ups, sweep -- every lane
+python scripts/tick.py --digest   # the morning message (skips non-working days)
+```
+
+`.github/workflows/` has both jobs ready to run; they need the repository secrets listed in
+**[docs/running-without-a-server.md](docs/running-without-a-server.md)**.
+
+**Read that document before choosing this.** The cost is not latency — it is that *every Slack
+button stops working*, including both approval flows and `/ops`. Outgoing messages still arrive;
+nothing can come back. Hosting the process keeps all of it and is one container with no public URL.
+
 ## Configuration beyond `.env`
 
 - **`config/routing.yaml`**: which model serves which job, by tier, with fail-over. Model ids are verified against the provider; pick final models by evaluating on real notes.
@@ -210,8 +227,9 @@ core/
   gateway.py        the single path to every model (LiteLLM)
 config/             model routing and prompts
 migrations/         Alembic (0001 core, 0002 follow-ups, 0003 notion sync, 0004 alert outbox)
-scripts/            demo.py, set_lead.py, init_queue.py, bench_db.py, migrate_all.py,
-                    prove_lane_isolation.py, make_build_plan_pdf.py
+scripts/            demo.py, set_lead.py, init_queue.py, bench_db.py, tick.py,
+                    migrate_all.py, prove_lane_isolation.py, make_build_plan_pdf.py
+.github/workflows/  tick.yml and digest.yml -- the no-server path
 demo/               sample meeting note and a recorded model reply
 docs/               build plan (PDF), Loom script, core-service plan
 tests/              148 tests
