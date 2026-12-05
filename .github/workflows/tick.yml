@@ -51,3 +51,25 @@ jobs:
           RUN_WORKER: "false"
           RUN_SLACK: "false"
         run: python scripts/tick.py --verbose
+
+      # The backstop for the doorbell: if a dispatch was debounced away, dropped, or the Worker was
+      # down, the clicks are still queued and this picks them up. `if: always()` because a failed
+      # poll must not strand somebody's Done.
+      - name: drain queued clicks
+        if: always()
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          NOTION_PAT: ${{ secrets.NOTION_PAT }}
+          SLACK_OAUTH_TOKEN: ${{ secrets.SLACK_OAUTH_TOKEN }}
+          SLACK_ALERTS_CHANNEL: ${{ secrets.SLACK_ALERTS_CHANNEL }}
+          FOUNDER_DATABASE_URL: ${{ secrets.FOUNDER_DATABASE_URL }}
+          FOUNDER_DATABASE_URL_UNPOOLED: ${{ secrets.FOUNDER_DATABASE_URL_UNPOOLED }}
+          NOTION_FOUNDER_PAT: ${{ secrets.NOTION_FOUNDER_PAT }}
+          NOTION_FOUNDER_TASKS_DS: ${{ secrets.NOTION_FOUNDER_TASKS_DS }}
+          NOTION_FOUNDER_PROJECTS_DS: ${{ secrets.NOTION_FOUNDER_PROJECTS_DS }}
+          NOTION_FOUNDER_MEETINGS_DS: ${{ secrets.NOTION_FOUNDER_MEETINGS_DS }}
+          FOUNDER_SLACK_IDS: ${{ secrets.FOUNDER_SLACK_IDS }}
+          RUN_WORKER: "false"
+          RUN_SLACK: "false"
+        run: python scripts/tick.py --drain --verbose

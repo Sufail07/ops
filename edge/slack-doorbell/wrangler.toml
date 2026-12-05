@@ -1,0 +1,22 @@
+name = "ops-brain-doorbell"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Debounce state for the GitHub dispatch. Create it once:
+#   wrangler kv namespace create DISPATCH_KV
+# then paste the id below. Without it every click dispatches, which costs a billed Actions minute
+# each -- the Worker still works, it is just expensive.
+# [[kv_namespaces]]
+# binding = "DISPATCH_KV"
+# id = "..."
+
+[vars]
+GITHUB_REPO = "Sufail07/ops"
+
+# Secrets -- set with `wrangler secret put <NAME>`, never in this file:
+#   SLACK_SIGNING_SECRET    Basic Information -> App Credentials
+#   SLACK_BOT_TOKEN         xoxb-..., needed only to open the Slipping modal
+#   DATABASE_URL            team lane, as the INSERT-only doorbell role
+#   FOUNDER_DATABASE_URL    founder lane, same
+#   GITHUB_TOKEN            a fine-grained PAT with Contents: read & write on this repo only

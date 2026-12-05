@@ -11,32 +11,25 @@ its own. **Read "What you give up" first** — the trade is real and it is not a
 
 ## What you give up
 
-**The Slack buttons stop working. All of them.**
+**Less than this document used to say.** The Slack buttons survive, via an edge doorbell
+(`edge/slack-doorbell/`): a Cloudflare Worker that verifies Slack's signature, opens the Slipping
+modal inside the three seconds a `trigger_id` lives, queues the interaction, and acks. The real work
+happens on the next drain, in Python, with every permission check unchanged.
 
-Slack interactivity needs a URL that answers Slack's verification handshake and returns within three
-seconds. A scheduled run is not listening when somebody clicks, and nothing queues the click.
+What that costs:
 
-| Gone | Where it lives today |
+| | |
 | --- | --- |
-| **Done · On track · Slipping** on every task | `core/slack/blocks.py:43`, attached to every alert, follow-up and digest item |
-| The **Slipping** modal (date picker + reason) | `core/slack/app.py:166` |
-| **Approve / Reject** a date change | `core/slack/app.py:159` |
-| **Approve / Reject / Approve all** meeting proposals | `core/slack/app.py:161` |
-| `/ops plan` and `/ops why` | `core/slack/app.py:178` |
+| **Delay** | A click shows "✓ Recording…" at once; the real result lands a few minutes later, when the drain runs |
+| **Late rejections** | Press Done on somebody else's task and the refusal arrives with that delay, not instantly |
+| **Local testing** | Socket Mode and a Request URL are mutually exclusive per Slack app, so once this is on, clicks go to the Worker from any workspace. Keeping local button testing needs a second Slack app |
+| **One more surface** | Cloudflare, with the two database URLs in its secrets |
 
-This matters more than it sounds. Ops Brain reads Notion and ranks work; **the buttons are the only
-way anything gets back in.** Without them it can tell people things and never hear anything back,
-and Notion only stays accurate if people go and update it by hand — which is the problem the tool
-exists to solve.
+What it does **not** cost: no button is lost, no approval moves to Notion, and no business logic is
+duplicated outside Python. The Worker holds a Postgres role that can `INSERT` into one table and
+nothing else — it records intent and never grants it.
 
-Outgoing messages are unaffected: the digest, slip alerts and follow-ups all still arrive, because
-posting is an outbound API call. It is only the replies that are lost.
-
-So the honest version of this setup is: **Ops Brain becomes a reporting tool, and Notion becomes the
-place people act.** If that is not acceptable, host the process instead — it is one container, no
-public URL, and roughly $5/month.
-
----
+Outgoing messages were never at risk: the digest, slip alerts and follow-ups are outbound API calls.
 
 ## Option A — GitHub Actions (recommended if you do this)
 
@@ -141,6 +134,9 @@ python scripts/tick.py              # sync, alert, extract meetings, follow-ups,
 python scripts/tick.py --digest     # the morning message; skips weekends and holidays
 python scripts/tick.py --digest --dry   # print what would be sent, send nothing
 python scripts/tick.py --sweep      # outbox only; cheap, safe to call very often
+python scripts/tick.py --drain      # run the Slack clicks the doorbell queued
+python scripts/tick.py --notes-pending  # meeting notes waiting to be read (for the routine agent)
+python scripts/tick.py --notes-save F   # store what the agent extracted; non-zero exit if invalid
 ```
 
 It is safe to run concurrently with itself, or with a hosted worker: the poll takes a per-lane
@@ -153,3 +149,45 @@ and a green one means the work was done.
 
 The Procrastinate periodic jobs in `core/jobs.py` are inert in this mode: nothing runs them without
 a worker. They stay for the hosted path.
+
+---
+
+## The edge doorbell
+
+`edge/slack-doorbell/` — a Cloudflare Worker. Free tier is ample: ~0.3% of the daily request
+allowance for a team clicking a few hundred times, and the 10ms CPU budget is generous because
+waiting on the network does not count against it. The Worker does an HMAC and one `INSERT`.
+
+```bash
+cd edge/slack-doorbell && npm install
+npx wrangler kv namespace create DISPATCH_KV   # paste the id into wrangler.toml
+npx wrangler secret put SLACK_SIGNING_SECRET   # Basic Information -> App Credentials
+npx wrangler secret put SLACK_BOT_TOKEN        # only used to open the Slipping modal
+npx wrangler secret put DATABASE_URL           # as the INSERT-only doorbell role
+npx wrangler secret put FOUNDER_DATABASE_URL
+npx wrangler secret put GITHUB_TOKEN           # fine-grained PAT, this repo only
+npx wrangler deploy
+```
+
+Then in the Slack app: **turn Socket Mode off**, and set the Request URL, the Interactivity URL and
+the `/ops` command URL to the Worker's `https://…workers.dev` address.
+
+**Give the Worker its own Postgres role**, in both lane databases, so a compromised Worker cannot
+read a single task:
+
+```sql
+CREATE ROLE doorbell LOGIN PASSWORD '…';
+GRANT INSERT ON slack_clicks TO doorbell;
+GRANT USAGE ON SEQUENCE slack_clicks_id_seq TO doorbell;
+```
+
+### Why the debounce matters
+
+The Worker asks GitHub to drain by `repository_dispatch`, at most once per five minutes, tracked in
+KV. Every dispatch is a **billed Actions minute**, so firing on every click would make a busy
+afternoon cost more than hosting. Without the KV namespace the Worker still works — it just
+dispatches every time.
+
+The debounce is a cost control, not a correctness one. The scheduled tick drains as well
+(`tick.yml`, `if: always()`), so a dispatch that was debounced away, dropped, or never sent because
+Cloudflare was down means clicks arrive **late, not lost**.
