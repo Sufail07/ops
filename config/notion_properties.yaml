@@ -1,0 +1,56 @@
+# Property names exactly as they are in this Notion workspace.
+#
+# Notion is the source of truth. Nothing in this repository renames a property there, and nothing
+# assumes a name it was not told -- which is what used to happen: core/notion/mapping.py hardcoded
+# "Task name", "Due date", "Goal", and a workspace that called them anything else got a 400 on
+# every write and silently empty reads on the way back.
+#
+# `null` means the property does not exist here. It is then neither read nor written, instead of
+# being written and rejected. That is the honest way to say "this workspace does not track that",
+# and it is deliberately different from naming a property that does not exist.
+#
+# The title property is the one exception: Notion guarantees each database has exactly one, so if
+# the name below does not match, the code finds it by type rather than failing.
+
+tasks:
+  title: Task                 # the title column
+  status: Status
+  status_todo: To do          # the option a newly approved task is created with
+  status_done: Done           # the option set when somebody presses Done
+  # This workspace's Status options, mapped onto the four states the engine reasons about
+  # (todo / doing / blocked / done). An option missing from here is read as todo and warned about,
+  # so adding one in Notion degrades gracefully instead of being silently treated as not-started.
+  # "Archived" maps to done because the engine's only question is whether to keep chasing it.
+  status_map:
+    To do: todo
+    Doing: doing
+    Done: done
+    Archived: done
+  due: Due
+  assignee: assignee          # a Notion `people` column; only real Notion user ids can go in it
+  owner_text: null            # where a spoken name goes when it is not a Notion user
+  goal: Project               # relation to the Projects database
+  depends_on: Blocked by      # relation to other tasks that must finish first
+  estimate_days: null
+  description: null           # the provenance note written when a proposal becomes a task
+  # The frozen agreed plan: each task's due date as first seen. Clearing it in Notion re-baselines
+  # that task on the next sync -- deliberately a person's act, never the program's.
+  baseline: Agreed date
+  # Written back by the ranking engine. All null here: this workspace has nowhere to put them,
+  # and inventing columns in somebody's database is not this program's job.
+  out_priority: null
+  out_reason: null
+  out_risk: null
+  out_finish: Projected finish   # the coloured bar on the timeline; the due date stays untouched
+
+projects:
+  title: Project
+  weight: null                # how much this goal matters; absent means every goal weighs the same
+  target_date: Due
+  out_health: null
+  out_reason: null
+
+meetings:
+  title: Meeting
+  date: Date                  # load-bearing: sync.pending_meeting_notes filters on it, so a page
+                              # written without this one is invisible to the pipeline for good

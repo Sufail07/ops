@@ -7,22 +7,94 @@ import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+import yaml
+
 from core.graph.engine import GoalHealth, Risk, TaskState
 from core.models import Goal, Status, Task
 from core.priority.engine import PriorityItem
+from core.settings import ROOT
 
-# Property names in the user's Notion databases
-T_TITLE, T_DUE, T_STATUS, T_ASSIGNEE = "Task name", "Due date", "Status", "Assignee"
-T_GOAL, T_DEPENDS, T_ESTIMATE = "Goal", "Depends on", "Estimate (days)"
-T_OWNER_TEXT = "Owner (name)"  # fallback for owners who are not Notion users (or whose Notion user we cannot assign)
-T_OUT_PRIORITY, T_OUT_REASON, T_OUT_RISK, T_OUT_FINISH = "Ops priority", "Rank reason", "Risk", "Projected finish"
-P_TITLE, P_WEIGHT, P_TARGET, P_OUT_HEALTH, P_OUT_REASON = "Name", "Weight", "Target date", "Health", "Health reason"
-# Meeting Notes. M_DATE is load-bearing in a way the others are not: sync.pending_meeting_notes
-# filters on `Date on_or_after`, so a meeting page written without it is invisible to the pipeline
-# for good -- the transcript lands and nothing ever reads it.
-M_TITLE, M_DATE = "Meeting name", "Date"
+# Property names. Notion is the source of truth for what a column is called, so these are loaded
+# rather than hardcoded -- "Task name", "Due date", "Goal" is one workspace's vocabulary, and a
+# workspace using any other got a 400 on every write and silently empty dicts on every read.
+#
+# DEFAULT_PROPERTIES is the reference schema: the names this project was written against, and what
+# the demo and the test fixtures build. config/notion_properties.yaml overrides it per workspace,
+# key by key, so a partial file only has to name what differs.
+#
+# A value of None means the column does not exist in that workspace. _prop() already returns {}
+# for it and writable() drops it before a write, so an absent column costs that one field and
+# nothing else.
+DEFAULT_PROPERTIES: dict[str, Any] = {
+    "tasks": {
+        "title": "Task name", "status": "Status", "status_todo": "Not started", "status_done": "Done",
+        "status_map": {"Not started": "todo", "In progress": "doing", "Blocked": "blocked", "Done": "done"},
+        "due": "Due date", "assignee": "Assignee", "owner_text": "Owner (name)",
+        "goal": "Goal", "depends_on": "Depends on", "estimate_days": "Estimate (days)",
+        "description": "Description",
+        # The frozen agreed plan. None by default: a workspace without it simply has no baseline,
+        # and "later than we agreed" is then a question nobody can answer rather than one answered
+        # wrongly from a due date somebody has since moved.
+        "baseline": None,
+        "out_priority": "Ops priority", "out_reason": "Rank reason",
+        "out_risk": "Risk", "out_finish": "Projected finish",
+    },
+    "projects": {
+        "title": "Name", "weight": "Weight", "target_date": "Target date",
+        "out_health": "Health", "out_reason": "Health reason",
+    },
+    "meetings": {"title": "Meeting name", "date": "Date"},
+}
 
-STATUS_MAP = {"not started": Status.TODO, "in progress": Status.DOING, "blocked": Status.BLOCKED, "done": Status.DONE}
+
+def writable(props: dict) -> dict:
+    """Drop anything keyed by a property this workspace does not have.
+
+    Writing to a name Notion does not know is a 400 that fails the whole page, so one missing
+    optional column would cost the entire task rather than just that field.
+    """
+    return {k: v for k, v in props.items() if k}
+
+
+def load_properties(props: dict[str, Any] | None = None) -> None:
+    """Rebind the property names, merging `props` over DEFAULT_PROPERTIES.
+
+    Every caller reads these as attributes (`m.T_TITLE`) rather than importing the values, so
+    rebinding here reaches all of them. That is what lets the test suite pin a known schema
+    instead of inheriting whichever workspace this checkout happens to point at -- those tests are
+    about mapping logic, not about what one Notion database calls its columns.
+    """
+    global T_TITLE, T_DUE, T_STATUS, T_ASSIGNEE, T_GOAL, T_DEPENDS, T_ESTIMATE  # noqa: PLW0603
+    global T_OWNER_TEXT, T_DESCRIPTION, T_BASELINE, T_OUT_PRIORITY, T_OUT_REASON  # noqa: PLW0603
+    global T_OUT_RISK, T_OUT_FINISH, STATUS_TODO, STATUS_DONE, STATUS_MAP  # noqa: PLW0603
+    global P_TITLE, P_WEIGHT, P_TARGET, P_OUT_HEALTH, P_OUT_REASON, M_TITLE, M_DATE  # noqa: PLW0603
+
+    merged = {k: {**v, **((props or {}).get(k) or {})} for k, v in DEFAULT_PROPERTIES.items()}
+    t, pr, mt = merged["tasks"], merged["projects"], merged["meetings"]
+
+    T_TITLE, T_DUE, T_STATUS, T_ASSIGNEE = t["title"], t["due"], t["status"], t["assignee"]
+    T_GOAL, T_DEPENDS, T_ESTIMATE = t["goal"], t["depends_on"], t["estimate_days"]
+    T_OWNER_TEXT, T_DESCRIPTION = t["owner_text"], t["description"]
+    T_BASELINE = t["baseline"]
+    T_OUT_PRIORITY, T_OUT_REASON = t["out_priority"], t["out_reason"]
+    T_OUT_RISK, T_OUT_FINISH = t["out_risk"], t["out_finish"]
+    STATUS_TODO, STATUS_DONE = t["status_todo"], t["status_done"]
+    # Keys lowercased so the lookup survives capitalisation drift in the Notion UI.
+    STATUS_MAP = {k.strip().lower(): Status(v) for k, v in (t.get("status_map") or {}).items()}
+    P_TITLE, P_WEIGHT, P_TARGET = pr["title"], pr["weight"], pr["target_date"]
+    P_OUT_HEALTH, P_OUT_REASON = pr["out_health"], pr["out_reason"]
+    # M_DATE is load-bearing in a way the others are not: sync.pending_meeting_notes filters on
+    # `Date on_or_after`, so a meeting page written without it is invisible to the pipeline for
+    # good -- the transcript lands and nothing ever reads it.
+    M_TITLE, M_DATE = mt["title"], mt["date"]
+
+
+def _configured() -> dict[str, Any]:
+    path = ROOT / "config" / "notion_properties.yaml"
+    return yaml.safe_load(path.read_text()) if path.exists() else {}
+
+
+load_properties(_configured())
 RISK_LABEL = {Risk.OK: "On track", Risk.AT_RISK: "At risk", Risk.OFF_TRACK: "Off track", Risk.UNKNOWN: "Unknown"}
 HEALTH_LABEL = {"on_track": "On track", "at_risk": "At risk", "off_track": "Off track"}
 # Notion rounds last_edited_time to the minute, so allow a margin when recognising our own write-backs.
@@ -115,17 +187,18 @@ def _rich(s: str) -> dict:
 
 def task_outputs(item: PriorityItem | None, state: TaskState) -> dict[str, Any]:
     if state.risk == Risk.DONE or item is None:
-        return {T_OUT_PRIORITY: {"select": None}, T_OUT_REASON: _rich(""), T_OUT_RISK: {"select": None},
-                T_OUT_FINISH: {"date": None}}
+        return writable({T_OUT_PRIORITY: {"select": None}, T_OUT_REASON: _rich(""),
+                         T_OUT_RISK: {"select": None}, T_OUT_FINISH: {"date": None}})
     reason = item.why + (f" | {'; '.join(state.reasons)}" if state.reasons else "")
-    return {T_OUT_PRIORITY: {"select": {"name": item.band}}, T_OUT_REASON: _rich(reason),
-            T_OUT_RISK: {"select": {"name": RISK_LABEL[state.risk]}},
-            T_OUT_FINISH: {"date": {"start": state.projected_finish.isoformat()} if state.projected_finish else None}}
+    return writable({T_OUT_PRIORITY: {"select": {"name": item.band}}, T_OUT_REASON: _rich(reason),
+                     T_OUT_RISK: {"select": {"name": RISK_LABEL[state.risk]}},
+                     T_OUT_FINISH: {"date": {"start": state.projected_finish.isoformat()} if state.projected_finish else None}})
 
 
 def goal_outputs(h: GoalHealth) -> dict[str, Any]:
     label = HEALTH_LABEL.get(h.status)  # no_tasks: leave Health empty rather than claim it is healthy
-    return {P_OUT_HEALTH: {"select": {"name": label}} if label else {"select": None}, P_OUT_REASON: _rich(h.reason)}
+    return writable({P_OUT_HEALTH: {"select": {"name": label}} if label else {"select": None},
+                     P_OUT_REASON: _rich(h.reason)})
 
 
 def payload_hash(props: dict[str, Any]) -> str:
