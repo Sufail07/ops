@@ -84,7 +84,7 @@ def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResul
         log.warning(w_)  # warnings describe Notion data to fix; logged, not stored as events (they repeat every poll)
 
     if writeback:
-        res.writebacks = _write_back(db, notion, tasks, goals, writes, previous, today, res)
+        res.writebacks = _write_back(db, notion, tasks, goals, writes, previous, today, res, task_pages)
     return res
 
 
@@ -103,8 +103,32 @@ def _sync_people(db: Database, notion: NotionClient, tasks: list[Task], known: l
         db.ensure_people(new)
 
 
+def _baseline_writes(task_pages: list[dict]) -> dict[str, dict[str, Any]]:
+    """Freeze the agreed plan: each task's due date as first seen, written once and never again.
+
+    Without it, "three days later than planned" can only be measured against the due date -- which
+    is the very thing that moved, so every slip measures zero. The baseline is what makes a
+    timeline able to show two bars: what was agreed, and where it lands now.
+
+    Re-baselining is deliberately a person's act: clear the column in Notion and the next sync
+    freezes the current date. Nothing here ever overwrites a baseline that exists, because a plan
+    that silently re-agrees itself is not a plan.
+    """
+    if not m.T_BASELINE:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for page in task_pages:
+        if page.get("in_trash") or page.get("archived") or m._prop(page, m.T_BASELINE).get("date"):
+            continue
+        due = m._date(page, m.T_DUE)
+        if due:
+            out[page["id"]] = {m.T_BASELINE: {"date": {"start": due.isoformat()}}}
+    return out
+
+
 def _write_back(db: Database, notion: NotionClient, tasks: list[Task], goals: list, writes: dict,
-                previous: dict, today: date, res: SyncResult) -> int:
+                previous: dict, today: date, res: SyncResult,
+                task_pages: list[dict] | None = None) -> int:
     try:
         graph = TaskGraph(tasks, goals)
     except CycleError as e:
@@ -114,6 +138,8 @@ def _write_back(db: Database, notion: NotionClient, tasks: list[Task], goals: li
     items = {i.task_id: i for i in prioritise(graph, analysis, today, previous=previous)}
     desired: dict[str, dict[str, Any]] = {t.id: m.task_outputs(items.get(t.id), analysis[t.id]) for t in tasks}
     desired |= {g.id: m.goal_outputs(graph.goal_health(g.id, analysis)) for g in goals}
+    for page_id, props in _baseline_writes(task_pages or []).items():
+        desired[page_id] = {**desired.get(page_id, {}), **props}
 
     done: list[tuple[str, str, datetime]] = []
     for page_id, props in desired.items():

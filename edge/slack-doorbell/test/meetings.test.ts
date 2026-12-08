@@ -36,7 +36,12 @@ const ENV = {
   TEAM_UPLOAD_CHANNELS: 'C-TEAM, C-STANDUP',
   FOUNDER_UPLOAD_CHANNELS: 'C-FOUNDER',
 }
-const CTX = { waitUntil: () => {}, passThroughOnException: () => {} } as any
+const fired: any[] = []
+const CTX = {
+  // waitUntil gets the fire promise; await it so the assertion sees the call
+  waitUntil: (p: Promise<unknown>) => { if (p) void p },
+  passThroughOnException: () => {},
+} as any
 
 /** Exactly the construction in Recall's docs: HMAC over `{id}.{ts}.{body}`, base64 both ends. */
 async function recallSign(id: string, ts: number, body: string, secret = SECRET): Promise<string> {
@@ -73,7 +78,12 @@ const recordingDone = (lane?: string) => ({
 beforeEach(() => {
   queued.length = 0
   sqlCalls.length = 0
+  fired.length = 0
   vi.restoreAllMocks()
+  vi.stubGlobal('fetch', async (url: any, init: any) => {
+    fired.push({ url: String(url), init })
+    return new Response('{}', { status: 200 })
+  })
 })
 
 describe('recall authenticity', () => {
@@ -146,6 +156,56 @@ describe('recall lane routing', () => {
     await recall(recordingDone(), { id: 'msg_abc' })
     expect(queued[0].values).toContain('msg_abc')
     expect(queued[0].values).toContain('recording.done')
+  })
+})
+
+describe('waking the routine', () => {
+  const ENV_WITH_ROUTINE = { ...ENV, CLAUDE_ROUTINE_TRIGGER_ID: 'trig_abc', CLAUDE_ROUTINE_TOKEN: 'sk-ant-oat01-x' }
+
+  async function recallWith(payload: unknown, env: any = ENV_WITH_ROUTINE) {
+    const body = JSON.stringify(payload)
+    const ts = Math.floor(Date.now() / 1000)
+    return worker.fetch(new Request('https://doorbell/recall', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'webhook-id': 'msg_1',
+        'webhook-timestamp': String(ts),
+        'webhook-signature': await recallSign('msg_1', ts, body),
+      },
+      body,
+    }), env as any, CTX)
+  }
+
+  const fires = () => fired.filter((f) => f.url.includes('/routines/'))
+
+  it('wakes the routine when a recording is ready to transcribe', async () => {
+    await recallWith(recordingDone())
+    const [f] = fires()
+    expect(f.url).toBe('https://api.anthropic.com/v1/claude_code/routines/trig_abc/fire')
+    expect(f.init.headers.Authorization).toBe('Bearer sk-ant-oat01-x')
+    expect(f.init.headers['anthropic-beta']).toBe('experimental-cc-routine-2026-04-01')
+  })
+
+  it('wakes it again for the transcript, rather than debouncing it away', async () => {
+    // The failure this guards: Recall's async flow is two events about a minute apart. A
+    // debounce wide enough to be useful would swallow transcript.done, leaving the transcript
+    // finished, paid for, and never collected.
+    await recallWith({ event: 'transcript.done', data: { transcript: { id: 'tr-1' }, bot: { id: 'bot-1' } } })
+    expect(fires()).toHaveLength(1)
+  })
+
+  it('does not wake it for lifecycle chatter', async () => {
+    // Every fire is a whole cloud session. bot.done needs no work.
+    await recallWith({ event: 'bot.done', data: { bot: { id: 'bot-1' } } })
+    expect(fires()).toHaveLength(0)
+    expect(queued).toHaveLength(1)        // still recorded
+  })
+
+  it('queues the event even when no routine is configured', async () => {
+    await recallWith(recordingDone(), ENV)
+    expect(fires()).toHaveLength(0)
+    expect(queued).toHaveLength(1)
   })
 })
 

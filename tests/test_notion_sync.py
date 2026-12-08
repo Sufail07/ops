@@ -180,3 +180,47 @@ def test_meeting_extraction_runs_once_and_stores_proposals_only(db):
         row = c.execute("SELECT status, payload FROM proposals").fetchone()
         assert row["status"] == "Proposed" and row["payload"]["owner"] == "Rahul"
         assert c.execute("SELECT count(*) AS n FROM tasks").fetchone()["n"] == 4   # no task was created
+
+
+# ----- property names are configuration, not constants --------------------------------------------
+def test_a_workspace_may_call_its_columns_anything():
+    """Notion is the source of truth for column names. These were literals until a workspace that
+    called its title column "Task" instead of "Task name" produced a 400 on every write and an
+    empty dict on every read -- the write at least failed loudly; the read did not."""
+    try:
+        m.load_properties({"tasks": {"title": "Task", "due": "Due", "depends_on": "Blocked by",
+                                     "status_map": {"To do": "todo", "Doing": "doing"}}})
+        assert (m.T_TITLE, m.T_DUE, m.T_DEPENDS) == ("Task", "Due", "Blocked by")
+        assert m.STATUS_MAP["to do"] is Status.TODO and m.STATUS_MAP["doing"] is Status.DOING
+        # merged key by key: anything the workspace did not mention keeps the reference name
+        assert m.T_STATUS == "Status" and m.P_TITLE == "Name"
+    finally:
+        m.load_properties()
+
+
+def test_a_column_a_workspace_does_not_have_is_dropped_rather_than_written():
+    """None means "this workspace has no such column". Writing to a name Notion does not know is a
+    400 that fails the whole page, so one absent optional column would cost the entire task."""
+    try:
+        m.load_properties({"tasks": {"owner_text": None, "description": None}})
+        assert m.T_OWNER_TEXT is None and m.T_DESCRIPTION is None
+        assert m.writable({m.T_TITLE: 1, m.T_OWNER_TEXT: 2, m.T_DESCRIPTION: 3}) == {m.T_TITLE: 1}
+        assert m._prop({"properties": {}}, m.T_OWNER_TEXT) == {}   # and reads stay harmless
+    finally:
+        m.load_properties()
+
+
+def test_the_shipped_workspace_config_is_loadable_and_complete():
+    """config/notion_properties.yaml is live configuration -- a typo in it is a production failure,
+    not a test one, so it is checked here rather than discovered on a write."""
+    cfg = m._configured()
+    assert set(cfg) <= set(m.DEFAULT_PROPERTIES), f"unknown section: {set(cfg) - set(m.DEFAULT_PROPERTIES)}"
+    for section, names in cfg.items():
+        unknown = set(names) - set(m.DEFAULT_PROPERTIES[section])
+        assert not unknown, f"{section}: unknown key(s) {sorted(unknown)}"
+    try:
+        m.load_properties(cfg)
+        assert m.T_TITLE and m.T_STATUS and m.M_DATE, "title, status and meeting date cannot be absent"
+        assert m.STATUS_TODO in (m.STATUS_MAP and [k for k in cfg["tasks"].get("status_map", {})] or [m.STATUS_TODO])
+    finally:
+        m.load_properties()

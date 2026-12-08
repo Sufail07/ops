@@ -1,0 +1,24 @@
+# Probe only. Separate from ops-brain-doorbell on purpose: the doorbell is live and verifying
+# Recall signatures, and a beta container binding has no business near it until this answers
+# whether a container can reach Postgres at all.
+name = "ops-brain-runner"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[[containers]]
+class_name = "MeetingRunner"
+image = "./Dockerfile"
+max_instances = 1
+# lite is 1/16 vCPU and 256 MiB -- plenty to open a socket, and the cheapest way to find out.
+instance_type = "lite"
+
+[[durable_objects.bindings]]
+name = "RUNNER"
+class_name = "MeetingRunner"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MeetingRunner"]
+
+# Secrets -- `wrangler secret put <NAME>`:
+#   DATABASE_URL   the APP role, not the INSERT-only doorbell one: the real runner has to read

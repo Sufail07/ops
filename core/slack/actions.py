@@ -118,7 +118,7 @@ def mark_done(rt: Runtime, slack_uid: str, task_id: str, prefer: str | None = No
         return UNLINKED
     if not can_act_on(person, task, lane):
         return ActionResult(False, f"“{task.title}” belongs to {task.owner}. Only they or a lead can mark it done.")
-    lane.notion.update_page(task_id, {m.T_STATUS: {"status": {"name": "Done"}}})
+    lane.notion.update_page(task_id, {m.T_STATUS: {"status": {"name": m.STATUS_DONE}}})
     lane.db.append_event("task.marked_done", task_id, {"via": "slack"}, person.name)
     lane.db.set_followup_outcome(task_id, "done")
     return ActionResult(True, f"✅ “{task.title}” marked done by {person.name}.",
@@ -250,8 +250,8 @@ def decide_meeting_proposals(rt: Runtime, cfg: Settings, slack_uid: str, meeting
             p = r["payload"]
             props: dict[str, Any] = {
                 m.T_TITLE: {"title": [{"text": {"content": p["title"][:200]}}]},
-                m.T_STATUS: {"status": {"name": "Not started"}},
-                "Description": {"rich_text": [{"text": {"content": (
+                m.T_STATUS: {"status": {"name": m.STATUS_TODO}},
+                m.T_DESCRIPTION: {"rich_text": [{"text": {"content": (
                     f"Proposed by Ops Brain from a meeting, approved by {person.name}.\n"
                     f"Owner discussed: {p.get('owner') or p.get('owner_spoken') or 'unassigned'}\n"
                     f"Evidence: “{p.get('evidence_quote', '')}”")[:1900]}}]},
@@ -265,10 +265,10 @@ def decide_meeting_proposals(rt: Runtime, cfg: Settings, slack_uid: str, meeting
                 props[m.T_ASSIGNEE] = {"people": [{"id": owner_person.id}]}
             elif p.get("owner") or p.get("owner_spoken"):      # otherwise keep the name, so the task still has an owner
                 props[m.T_OWNER_TEXT] = {"rich_text": [{"text": {"content": (p.get("owner") or p["owner_spoken"])[:200]}}]}
-            created[p["local_id"]] = cfg_create(lane, cfg, props)["id"]
+            created[p["local_id"]] = cfg_create(lane, cfg, m.writable(props))["id"]
         for r in claimed:  # dependencies need the new page ids, so they are linked in a second pass
             deps = [created[d] for d in r["payload"].get("depends_on", []) if d in created]
-            if deps:
+            if deps and m.T_DEPENDS:
                 lane.notion.update_page(created[r["local_id"]], {m.T_DEPENDS: {"relation": [{"id": d} for d in deps]}})
     except Exception:
         for r in claimed:  # nothing is half-approved: reopen the ones we did not manage to create

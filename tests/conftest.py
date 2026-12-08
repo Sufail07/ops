@@ -13,7 +13,15 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from core.db import Database
+from core.notion import mapping as _mapping
 from core.settings import get_settings
+
+# Pin the reference schema. Property names are per-workspace configuration
+# (config/notion_properties.yaml), and these tests are about mapping logic, not about what one
+# Notion database happens to call its columns -- without this, pointing the checkout at a
+# different workspace silently breaks seventeen tests that have nothing to do with naming.
+# core/notion/mapping.py has its own test for the override path.
+_mapping.load_properties()
 
 _S = get_settings()
 
