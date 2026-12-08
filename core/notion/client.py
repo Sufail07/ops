@@ -67,6 +67,17 @@ class NotionClient:
             body["children"] = children
         return self._request("POST", "/pages", body)
 
+    def append_blocks(self, page_id: str, children: list[dict]) -> int:
+        """Add blocks to the end of an existing page, in batches of 100.
+
+        create_page accepts at most 100 children, so anything longer -- an hour of transcript is
+        roughly 30 blocks, three hours is not -- has to arrive in pieces. The batching is not an
+        optimisation: a 101st child is a 400 from Notion, not a silent truncation.
+        """
+        for i in range(0, len(children), 100):
+            self._request("PATCH", f"/blocks/{page_id}/children", {"children": children[i:i + 100]})
+        return len(children)
+
     def archive_page(self, page_id: str) -> dict:
         return self._request("PATCH", f"/pages/{page_id}", {"in_trash": True})
 

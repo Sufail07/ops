@@ -13,6 +13,12 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 GITHUB_REPO = "Sufail07/ops"
+# Which Slack channels accept a dropped recording, and into which lane. Channel ids are not
+# secrets. Python re-derives the same mapping from settings and refuses a row that disagrees,
+# so these two lists must stay in step with MEETING_UPLOAD_CHANNELS / FOUNDER_MEETING_UPLOAD_CHANNELS.
+# TEAM_UPLOAD_CHANNELS = "C..."
+# FOUNDER_UPLOAD_CHANNELS = "C..."
+# FOUNDER_CALENDAR_ID = "..."   # routes calendar.sync_events for the founder notetaker
 
 # Secrets -- set with `wrangler secret put <NAME>`, never in this file:
 #   SLACK_SIGNING_SECRET    Basic Information -> App Credentials
@@ -20,3 +26,9 @@ GITHUB_REPO = "Sufail07/ops"
 #   DATABASE_URL            team lane, as the INSERT-only doorbell role
 #   FOUNDER_DATABASE_URL    founder lane, same
 #   GITHUB_TOKEN            a fine-grained PAT with Contents: read & write on this repo only
+#   RECALL_WEBHOOK_SECRET   whsec_..., the WORKSPACE verification secret from
+#                           Developers -> API Keys & Secrets -> Create Workspace Secret.
+#                           NOT the per-endpoint secret the webhooks page also shows: for
+#                           accounts created on or after 2025-12-15 that one is the wrong
+#                           key and every signature check fails silently.
+#   SONIOX_CALLBACK_SECRET  any value; Soniox echoes it back as the Authorization header

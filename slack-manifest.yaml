@@ -21,7 +21,13 @@ oauth_config:
       - commands          # the /ops slash command
       - users:read        # match Slack users to the team
       - users:read.email  # ...by email
+      - files:read        # download a recording dropped into a channel
 settings:
+  event_subscriptions:
+    # A recording dropped into a mapped channel becomes a meeting note. The channel decides
+    # the lane, which is why founder audio must go to a founders-only channel.
+    bot_events:
+      - file_shared
   interactivity:
     is_enabled: true      # buttons: Approve, Done, Slipping (delivered over Socket Mode)
   org_deploy_enabled: false

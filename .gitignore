@@ -14,3 +14,6 @@ demo/out/
 graphify-out/
 *.code-workspace
 *.egg-info/
+.env-test
+.env*
+extraction.json

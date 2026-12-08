@@ -23,6 +23,13 @@ export interface Env {
   SLACK_BOT_TOKEN: string
   DATABASE_URL: string           // team lane, INSERT-only role
   FOUNDER_DATABASE_URL?: string  // founder lane, same
+  RECALL_WEBHOOK_SECRET?: string // whsec_..., the WORKSPACE verification secret
+  SONIOX_CALLBACK_SECRET?: string
+  // Channel -> lane for dropped recordings, comma separated. Channel ids are not secrets, so these
+  // are plain vars; Python re-derives the same mapping and refuses a row that disagrees.
+  TEAM_UPLOAD_CHANNELS?: string
+  FOUNDER_UPLOAD_CHANNELS?: string
+  FOUNDER_CALENDAR_ID?: string
   GITHUB_TOKEN?: string
   GITHUB_REPO?: string           // "owner/name"
   DISPATCH_KV?: KVNamespace
@@ -51,6 +58,110 @@ async function verify(req: Request, raw: string, secret: string): Promise<string
   const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`v0:${ts}:${raw}`))
   const expected = 'v0=' + [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('')
   return sameSignature(expected, sig) ? null : 'signature mismatch'
+}
+
+const b64ToBytes = (b64: string): Uint8Array =>
+  Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+
+const bytesToB64 = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes))
+
+/**
+ * Recall signs nothing like Slack does, so this cannot reuse verify() above.
+ *
+ *   headers    webhook-id / webhook-timestamp / webhook-signature  (svix-* on legacy accounts)
+ *   signed     `{id}.{timestamp}.{body}`        -- dots, where Slack uses `v0:` and colons
+ *   key        the whsec_ secret base64-DECODED -- Slack's is used as raw UTF-8
+ *   compared   base64                           -- Slack compares hex
+ *
+ * Use the WORKSPACE verification secret. The webhooks dashboard also shows a per-endpoint secret,
+ * and for accounts created on or after 2025-12-15 that one is simply the wrong key: every
+ * signature fails and the meetings never arrive.
+ *
+ * The header can carry several space-separated signatures for 24 hours after a secret rotation,
+ * so any match is a pass rather than only the first.
+ */
+async function verifyRecall(raw: string, h: Headers, secret: string | undefined): Promise<string | null> {
+  const id = h.get('webhook-id') ?? h.get('svix-id')
+  const ts = h.get('webhook-timestamp') ?? h.get('svix-timestamp')
+  const sig = h.get('webhook-signature') ?? h.get('svix-signature')
+  if (!secret) return 'no Recall verification secret is configured'
+  if (!secret.startsWith('whsec_')) return 'the verification secret is not a whsec_ value'
+  if (!id || !ts || !sig) return 'missing webhook signature headers'
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > REPLAY_WINDOW_S) return 'timestamp outside the replay window'
+
+  const key = await crypto.subtle.importKey('raw', b64ToBytes(secret.slice('whsec_'.length)),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${id}.${ts}.${raw}`))
+  const expected = bytesToB64(new Uint8Array(mac))
+  for (const versioned of sig.split(' ')) {
+    const [version, value] = versioned.split(',')
+    if (version === 'v1' && sameSignature(expected, value ?? '')) return null
+  }
+  return 'signature mismatch'
+}
+
+const csv = (v: string | undefined): string[] =>
+  (v ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+
+/** Founder first, so a channel listed in both resolves to the lane that keeps it quieter. */
+function laneForChannel(env: Env, channel: string | undefined): string | null {
+  if (!channel) return null
+  if (csv(env.FOUNDER_UPLOAD_CHANNELS).includes(channel)) return 'founder'
+  if (csv(env.TEAM_UPLOAD_CHANNELS).includes(channel)) return 'team'
+  return null
+}
+
+async function queueMeeting(env: Env, lane: string, row: {
+  source: string; event: string; eventId: string; payload: unknown
+}): Promise<void> {
+  const sql = neon(laneUrl(env, lane))
+  // Both vendors retry a delivery they believe failed; the unique index on (source, event_id)
+  // makes the retry a no-op rather than a second Notion page full of duplicate proposals.
+  await sql`
+    INSERT INTO meeting_events (source, event, event_id, payload)
+    VALUES (${row.source}, ${row.event}, ${row.eventId}, ${JSON.stringify(row.payload)})
+    ON CONFLICT DO NOTHING`
+}
+
+/**
+ * Recall's door. The lane stamped on the bot decides which queue this lands in -- but that is a
+ * hint, not a grant: Python resolves the meeting through its own `meeting_bots` row and refuses
+ * anything it cannot place.
+ */
+async function recallDoor(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const raw = await req.text()
+  const bad = await verifyRecall(raw, req.headers, env.RECALL_WEBHOOK_SECRET)
+  if (bad) return new Response(bad, { status: 401 })
+
+  const body: any = JSON.parse(raw || '{}')
+  const data = body.data ?? {}
+  const stamped = data.bot?.metadata?.lane ?? data.recording?.metadata?.lane
+  const founderCal = env.FOUNDER_CALENDAR_ID && data.calendar_id === env.FOUNDER_CALENDAR_ID
+  const lane = stamped === 'founder' || founderCal ? 'founder' : 'team'
+
+  await queueMeeting(env, lane, {
+    source: 'recall',
+    event: String(body.event ?? 'unknown'),
+    eventId: req.headers.get('webhook-id') ?? req.headers.get('svix-id') ?? crypto.randomUUID(),
+    payload: body,
+  })
+  ctx.waitUntil(requestDrain(env))
+  return new Response('', { status: 200 })
+}
+
+/**
+ * Soniox's door. Nothing is read out of the body on purpose: Soniox does not publish the shape of
+ * what it posts, and a transcript that is finished and paid for must not be stranded because we
+ * could not parse a callback. The drain polls for finished jobs regardless; this endpoint exists
+ * so the callback has somewhere to succeed rather than being retried into the void.
+ */
+async function sonioxDoor(req: Request, env: Env): Promise<Response> {
+  const offered = req.headers.get('authorization')
+  if (!env.SONIOX_CALLBACK_SECRET || offered !== env.SONIOX_CALLBACK_SECRET) {
+    return new Response('bad callback secret', { status: 401 })
+  }
+  return new Response('', { status: 200 })
 }
 
 /** `ops_done:founder:<task_id>` -> ['done', 'founder', '<task_id>']. Mirrors blocks.parse_action_id,
@@ -151,6 +262,12 @@ export default {
 async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (req.method !== 'POST') return new Response('ops-brain doorbell', { status: 200 })
 
+    // Route on the path BEFORE verifying anything. verify() below demands Slack's signature
+    // headers, so without this branch every Recall delivery is rejected at the door.
+    const path = new URL(req.url).pathname
+    if (path === '/recall') return await recallDoor(req, env, ctx)
+    if (path === '/soniox') return await sonioxDoor(req, env)
+
     const raw = await req.text()
     const bad = await verify(req, raw, env.SLACK_SIGNING_SECRET)
     if (bad) return new Response(bad, { status: 401 })
@@ -160,6 +277,20 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
     if (ct.includes('application/json')) {
       body = JSON.parse(raw)
       if (body.type === 'url_verification') return Response.json({ challenge: body.challenge })
+      if (body.type === 'event_callback') {
+        const ev = body.event ?? {}
+        // The channel decides the lane, exactly as the invited address does for a call. A
+        // recording dropped anywhere else is ignored rather than filed somewhere plausible.
+        const lane = ev.type === 'file_shared' ? laneForChannel(env, ev.channel_id ?? ev.channel) : null
+        if (lane) {
+          await queueMeeting(env, lane, {
+            source: 'slack', event: 'file_shared',
+            eventId: body.event_id ?? `${ev.file_id}:${ev.event_ts}`, payload: body,
+          })
+          ctx.waitUntil(requestDrain(env))
+        }
+        return new Response('', { status: 200 })
+      }
     } else {
       const form = new URLSearchParams(raw)
       const payload = form.get('payload')

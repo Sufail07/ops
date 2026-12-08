@@ -71,7 +71,8 @@ def db(_shared_db):
         c.execute("ALTER TABLE events DISABLE TRIGGER events_no_truncate")
         try:
             c.execute("TRUNCATE inbox, followups, proposals, risk_events, priority_snapshots, notion_writes, "
-                      "edges, tasks, goals, people, alert_outbox, events, runs, slack_clicks CASCADE")
+                      "edges, tasks, goals, people, alert_outbox, events, runs, slack_clicks, "
+                      "meeting_events, meeting_bots CASCADE")
         finally:
             c.execute("ALTER TABLE events ENABLE TRIGGER events_no_truncate")
     return _shared_db

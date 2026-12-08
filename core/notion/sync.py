@@ -142,7 +142,7 @@ def pending_meeting_notes(lane: Lane, today: date, lookback_days: int = 14) -> l
     """
     db, notion = lane.db, lane.notion
     since = (today - timedelta(days=lookback_days)).isoformat()
-    pages = notion.query_all(lane.meetings_ds, {"property": "Date", "date": {"on_or_after": since}})
+    pages = notion.query_all(lane.meetings_ds, {"property": m.M_DATE, "date": {"on_or_after": since}})
     goals, people_rows, extracted = db.load_extraction_state()
     people = {p.name: list(p.aliases) for p in people_rows}
     out: list[dict[str, Any]] = []
@@ -154,8 +154,8 @@ def pending_meeting_notes(lane: Lane, today: date, lookback_days: int = 14) -> l
         if len(text.strip()) < 40:
             continue  # empty or still being written; try again on the next poll
         out.append({"lane": lane.name, "meeting_id": pid,
-                    "title": m._plain(m._prop(page, "Meeting name").get("title")) or "meeting",
-                    "meeting_date": (m._date(page, "Date") or m.parse_ts(page["created_time"]).date()),
+                    "title": m._plain(m._prop(page, m.M_TITLE).get("title")) or "meeting",
+                    "meeting_date": (m._date(page, m.M_DATE) or m.parse_ts(page["created_time"]).date()),
                     "text": text, "goals": [{"id": g.id, "name": g.name} for g in goals], "people": people})
     return out
 

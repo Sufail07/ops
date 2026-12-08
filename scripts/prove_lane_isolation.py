@@ -12,6 +12,13 @@ So this asserts the boundary from the outside:
   3. The founder key CAN reach them, so a pass does not merely mean "both keys are broken".
   4. The founder key cannot reach the team's databases, so the split is not one-way.
   5. The two lanes point at different Postgres databases.
+  6. `--lane founder` builds only the founder lane, so the reading step holds one key and not two.
+  7. Nothing that assigns a meeting to a lane -- a notetaker calendar, an upload channel, a
+     recordings space -- is shared between the two, or answers for something unmapped.
+
+Checks 6 and 7 are the process boundary rather than the vendor one, and it is here rather than only in the
+test suite because it depends on this machine's configuration: the tests prove the code narrows
+correctly, this proves that what it narrows to is the lane you think it is.
 
 A failure here is not a test failure, it is a live misconfiguration. Re-run it whenever the Notion
 connections change.
@@ -88,6 +95,36 @@ def main() -> int:
     t, f = urlparse(s.direct_url), urlparse(s.founder_direct_url)
     same = (t.hostname, t.path) == (f.hostname, f.path)
     check("separate databases", not same, f"{t.path.lstrip('/')} vs {f.path.lstrip('/')}")
+
+    print("\n5. --lane founder must build the founder lane and nothing else")
+    # get_runtime caches, so only one scoping can be built per process; the founder one is the
+    # direction that matters, because that is how the reading step runs.
+    from core.lane import FOUNDER, TEAM          # noqa: PLC0415  (kept out of the import block above
+    from core.runtime import get_runtime         # noqa: PLC0415   so checks 1-4 run without a database)
+    try:
+        lanes = set(get_runtime(FOUNDER).lanes)
+        check("only the founder lane is built", lanes == {FOUNDER}, f"built: {sorted(lanes) or 'nothing'}")
+        check("no team lane in a founder run", TEAM not in lanes,
+              "the team key and pool were never created" if TEAM not in lanes
+              else "THE TEAM LANE WAS BUILT TOO")
+    except Exception as e:  # noqa: BLE001  a failure to build is itself the answer
+        check("only the founder lane is built", False, f"{type(e).__name__}: {e}")
+
+    print("\n6. a meeting must not be able to be filed into the wrong lane")
+    # The calendar that was invited and the channel a recording landed in are the only two things
+    # that assign a lane. Both must refuse to answer for anything they were not told about.
+    check("an unmapped calendar has no lane", s.lane_for_calendar("some-other-calendar") is None,
+          "a calendar nobody mapped is skipped, not treated as team")
+    check("the two notetaker calendars are different",
+          not (s.recall_team_calendar_id and s.recall_team_calendar_id == s.recall_founder_calendar_id),
+          "one calendar for both lanes would put founder meetings in the shared workspace")
+    check("an unmapped channel has no lane", s.lane_for_upload_channel("C-SOMETHING") is None,
+          "a recording dropped anywhere else is ignored")
+    overlap = set(s.meeting_upload_channels) & set(s.founder_meeting_upload_channels)
+    check("no channel feeds both lanes", not overlap, f"shared: {sorted(overlap) or 'none'}")
+    check("the founder recordings board is not the shared one",
+          not (s.playbook_founder_board and s.playbook_founder_board == s.playbook_team_board),
+          "founder audio leaks as badly as a founder task")
 
     if failures:
         print(f"\n{len(failures)} CHECK(S) FAILED -- do not record a founder meeting until these pass:")

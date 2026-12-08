@@ -221,6 +221,95 @@ class Database:
         self._exec("UPDATE slack_clicks SET processed_at = now(), error = %s WHERE id = %s",
                    (error[:500] if error else None, click_id))
 
+    # ----- meetings (core/meetings/) ------------------------------------------------------
+    # Every read here is scoped to one lane's database by construction: this Database *is* the lane's.
+    MEETING_BOT_UPDATABLE = frozenset({"recording_id", "transcript_id", "notion_page_id",
+                                       "recording_url", "title", "error"})
+
+    def record_meeting_event(self, source: str, event: str, event_id: str, payload: dict) -> int | None:
+        """Queue a webhook for the next drain. None when it was already queued.
+
+        Both vendors retry a delivery they believe failed, and a retried transcript.done must not
+        produce a second Notion page.
+        """
+        rows = self._exec("""INSERT INTO meeting_events(source, event, event_id, payload)
+                             VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                          (source, event, event_id, Jsonb(payload)))
+        return rows[0]["id"] if rows else None
+
+    def pending_meeting_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Oldest first: recording.done has to be handled before the transcript.done it causes."""
+        return self._exec("SELECT * FROM meeting_events WHERE processed_at IS NULL ORDER BY id LIMIT %s",
+                          (limit,))
+
+    def mark_meeting_event_processed(self, row_id: int, error: str | None = None) -> None:
+        """Always called, success or failure -- one permanently bad event must not wedge the queue."""
+        self._exec("UPDATE meeting_events SET processed_at = now(), error = %s WHERE id = %s",
+                   (error[:500] if error else None, row_id))
+
+    def record_meeting_bot(self, bot_id: str, lane: str, *, source: str = "recall",
+                           calendar_id: str | None = None, calendar_event_id: str | None = None,
+                           title: str | None = None, starts_at: datetime | None = None,
+                           roster: list[str] | None = None) -> None:
+        """Remember which lane this bot belongs to, before the meeting happens.
+
+        This row is the lane boundary. It is written from the calendar that was invited or the
+        Slack channel a file landed in -- never from anything said in the meeting -- and it is
+        written into one lane's database only. Lookups later ask *this* database, so a webhook that
+        arrives against the wrong lane finds nothing and is refused.
+        """
+        self._exec("""INSERT INTO meeting_bots(bot_id, lane, source, calendar_id, calendar_event_id,
+                                               title, starts_at, roster)
+                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                      ON CONFLICT (bot_id) DO UPDATE SET
+                          calendar_id = EXCLUDED.calendar_id,
+                          calendar_event_id = EXCLUDED.calendar_event_id,
+                          title = COALESCE(EXCLUDED.title, meeting_bots.title),
+                          starts_at = EXCLUDED.starts_at,
+                          roster = EXCLUDED.roster""",
+                   (bot_id, lane, source, calendar_id, calendar_event_id, title, starts_at,
+                    Jsonb(roster or [])))
+
+    def unfinished_transcriptions(self, source: str = "soniox") -> list[dict[str, Any]]:
+        """Meetings whose transcript was asked for but never landed.
+
+        The drain polls these rather than depending on the vendor's callback body. Soniox does not
+        publish the shape of what it POSTs, and a webhook whose payload we cannot parse would mean
+        a transcript that is finished, paid for, and never collected. The callback is still useful
+        -- it makes this check happen sooner -- but nothing depends on reading it.
+        """
+        return self._exec("""SELECT * FROM meeting_bots
+                             WHERE source = %s AND transcript_id IS NOT NULL
+                               AND notion_page_id IS NULL AND error IS NULL
+                             ORDER BY created_at""", (source,))
+
+    def meeting_bot(self, bot_id: str) -> dict[str, Any] | None:
+        rows = self._exec("SELECT * FROM meeting_bots WHERE bot_id = %s", (bot_id,))
+        return rows[0] if rows else None
+
+    def meeting_bot_by(self, column: str, value: str) -> dict[str, Any] | None:
+        """Find a bot by recording_id or transcript_id.
+
+        `column` is checked against a fixed set rather than interpolated as given: it reaches this
+        from a webhook payload, and a column name cannot be a bound parameter.
+        """
+        if column not in ("recording_id", "transcript_id", "calendar_event_id"):
+            raise ValueError(f"not a lookup column: {column!r}")
+        rows = self._exec(f"SELECT * FROM meeting_bots WHERE {column} = %s ORDER BY created_at DESC LIMIT 1",
+                          (value,))
+        return rows[0] if rows else None
+
+    def update_meeting_bot(self, bot_id: str, **fields: Any) -> None:
+        bad = set(fields) - self.MEETING_BOT_UPDATABLE
+        if bad:
+            raise ValueError(f"not updatable on meeting_bots: {sorted(bad)}")
+        if not fields:
+            return
+        cols = sorted(fields)
+        sets = ", ".join(f"{c} = %s" for c in cols)
+        self._exec(f"UPDATE meeting_bots SET {sets} WHERE bot_id = %s",
+                   (*(fields[c] for c in cols), bot_id))
+
     def digest_recipients_since(self, since: datetime) -> set[str]:
         """Who already has a morning digest queued since `since` (local midnight).
 

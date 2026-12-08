@@ -90,6 +90,26 @@ def reconcile_poll(timestamp: int) -> dict:
     return run_poll(get_runtime(), get_settings())
 
 
+@app.periodic(cron="*/5 * * * *")
+@app.task(name="meeting_tick", queueing_lock="meeting_tick", retry=RETRY)
+def meeting_tick(timestamp: int) -> dict:
+    """Every 5 minutes: turn finished meetings into Notion pages.
+
+    Separate from reconcile_poll on purpose. This one talks to Recall and Soniox, and a vendor
+    being slow or down must not hold up the Notion sync, the slip alerts or the follow-ups -- the
+    things that work even when nobody recorded anything.
+    """
+    from datetime import datetime, timezone
+
+    from core.followups.hours import WorkingHours
+    from core.meetings.drain import drain_meetings
+    from core.settings import get_settings
+
+    cfg = get_settings()
+    today = WorkingHours.from_settings(cfg).local_today(datetime.now(timezone.utc))
+    return drain_meetings(get_runtime(), cfg, today)
+
+
 @app.periodic(cron="* * * * *")
 @app.task(name="sweep_outbox", queueing_lock="sweep_outbox", retry=RETRY)
 def sweep_outbox(timestamp: int) -> dict:
