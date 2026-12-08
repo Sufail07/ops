@@ -164,6 +164,35 @@ def test_the_approval_card_is_sent_once_the_extraction_is_stored(db):
     assert db._exec("SELECT count(*) n FROM tasks")[0]["n"] == 0   # nothing created in Notion yet
 
 
+def test_send_card_false_leaves_the_card_for_the_sweeper_rather_than_marking_it_sent(db):
+    """Why --no-card exists.
+
+    A reading step that holds no Slack token gets a ConsoleNotifier, and ConsoleNotifier's
+    send_proposals succeeds by printing. So the ordinary path would mark the card sent, and
+    db.unposted_cards (card_sent_at IS NULL) could never offer it to the sweeper again: the
+    proposals would sit in Postgres with nobody ever asked to approve them, while
+    proposal_followups chased a card that was never posted.
+
+    Not sending it at all is the honest state, and the next ordinary run posts it.
+    """
+    from core.notifier import ConsoleNotifier
+    from core.services import sweep
+
+    seed(db)
+    console = lane(db, ConsoleNotifier())
+    note, = pending_meeting_notes(console, TODAY)
+    save_extraction(console, note, RawExtraction.model_validate({"tasks": TASKS}), send_card=False)
+
+    waiting = db.unposted_cards(grace_seconds=0)
+    assert [r["local_id"] for r in waiting] == ["t1", "t2"]       # still owed to a person
+
+    posted = MemoryNotifier()
+    assert sweep(db, posted, grace_seconds=0)["cards"] == 1
+    (mid, _, rows), = posted.proposal_cards
+    assert mid == "mtg1" and len(rows) == 2
+    assert db.unposted_cards(grace_seconds=0) == []               # and not posted twice
+
+
 # ----- the repair loop ----------------------------------------------------------------------------
 def test_invalid_agent_output_is_rejected_rather_than_stored(db):
     seed(db)

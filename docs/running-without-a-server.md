@@ -88,9 +88,18 @@ unlimited minutes and can run `*/5`; that is the only thing standing in the way.
 5–20 minutes, occasionally not at all. For a morning digest this is irrelevant (hence 08:57 rather
 than 09:00). For slip alerts it means the real figure is "within the hour, usually", not 30 minutes.
 
-**GitHub disables cron workflows after 60 days of repository inactivity.** Silently, with no alert.
-If nobody pushes for two months, Ops Brain stops and nothing says so. Put a reminder somewhere, or
-accept that you will find out from a user.
+**The 60-day auto-disable does not apply here, but read the condition before relying on that.**
+GitHub's rule is scoped to public repositories: *"In a public repository, scheduled workflows are
+automatically disabled when no repository activity has occurred in 60 days."* This repo is private,
+so the schedule keeps running however quiet the repo goes. The catch is that this is the one
+sentence that flips if the repo is ever made public to get unlimited minutes — the change that buys
+`*/5` is the same change that introduces the silent stop.
+
+**Running out of minutes is the silent stop that does apply.** The default Actions spending limit
+is $0, and on a private repository that makes the end of the allowance a hard stop until the next
+billing cycle rather than a slow accrual. The tick alone is ~1,460 of the 2,000, so the drain is
+what decides whether a busy month fits. Either keep headroom or set a spending limit; a few hundred
+extra minutes costs single-digit dollars and removes the failure mode entirely.
 
 ---
 
