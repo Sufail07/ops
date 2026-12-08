@@ -8,6 +8,8 @@ Latency rules (Neon is ~200 ms away, so round trips are the cost, not SQL):
 from __future__ import annotations
 
 import contextlib
+import logging
+import os
 import zlib
 from datetime import date, datetime
 from typing import Any, Iterable, Sequence
@@ -50,19 +52,73 @@ def _people(rows) -> list[Person]:
                    r.get("email")) for r in rows]
 
 
+log = logging.getLogger("ops.db")
+
 class Database:
-    def __init__(self, url: str, *, min_size: int = 1, max_size: int = 5):
-        self.pool = ConnectionPool(
-            url, min_size=min_size, max_size=max_size, open=True,
-            kwargs={"row_factory": dict_row, "prepare_threshold": None, "autocommit": True})  # pgbouncer-safe
+    """Postgres, over a socket where there is one and over HTTPS where there is not.
+
+    The wire protocol is the real transport and everything here assumes it. The HTTP fallback
+    exists for one caller: the Claude routine that reads meeting notes runs in a sandbox whose
+    egress carries only HTTP, so a connection to 5432 is accepted and then closed -- identically
+    on a restricted and an unrestricted network, which is how we know no allowlist fixes it.
+
+    The fallback is narrow on purpose. try_lock and the outbox's FOR UPDATE SKIP LOCKED cannot
+    work without a session, and both exist to stop two runs doing the same work twice; a process
+    on HTTP raises rather than silently losing them. See core/http_sql.py.
+    """
+
+    def __init__(self, url: str, *, min_size: int = 1, max_size: int = 5, transport: str | None = None):
+        self.url = url
+        self.http: Any = None
+        self.pool: Any = None
+        want = (transport or os.environ.get("DATABASE_TRANSPORT") or "auto").lower()
+        if want not in ("auto", "socket", "http"):
+            raise ValueError(f"DATABASE_TRANSPORT must be auto, socket or http (got {want!r})")
+
+        if want != "http":
+            try:
+                self.pool = ConnectionPool(
+                    url, min_size=min_size, max_size=max_size, open=True, timeout=8,
+                    kwargs={"row_factory": dict_row, "prepare_threshold": None,
+                            "autocommit": True})  # pgbouncer-safe
+                self.pool.wait(timeout=8)   # fail here, not on the first query
+            except Exception:
+                if want == "socket":
+                    raise
+                # Not a retry: a blocked path stays blocked, and waiting again costs a timeout per
+                # query. One attempt decides the transport for this process.
+                if self.pool is not None:
+                    with contextlib.suppress(Exception):
+                        self.pool.close()
+                    self.pool = None
+                log.warning("no Postgres socket available; falling back to SQL over HTTPS")
+
+        if self.pool is None:
+            from core.http_sql import HttpSql  # noqa: PLC0415  optional path, keeps psycopg-only runs clean
+
+            self.http = HttpSql(url)
+
+    @property
+    def over_http(self) -> bool:
+        return self.http is not None
+
+    def _no_socket(self, what: str) -> RuntimeError:
+        return RuntimeError(
+            f"{what} needs a real Postgres session and this process only has HTTP. It guards "
+            f"against two runs doing the same work twice, so it fails rather than being skipped.")
 
     def close(self) -> None:
-        self.pool.close()
+        if self.pool is not None:
+            self.pool.close()
+        if self.http is not None:
+            self.http.close()
 
     @contextlib.contextmanager
     def try_lock(self, name: str):
         """Session advisory lock: yields True if we got it, False if another worker holds it. Prevents two
         Notion syncs (poll + a Slack click) from running at once and double-alerting."""
+        if self.over_http:
+            raise self._no_socket("an advisory lock")
         key = zlib.crc32(name.encode())
         with self.pool.connection() as c:
             got = c.execute("SELECT pg_try_advisory_lock(%s) AS got", (key,)).fetchone()["got"]
@@ -75,6 +131,9 @@ class Database:
     # ----- generic helpers -----------------------------------------------------------
     def read_all(self, queries: list[Q]) -> list[list[dict[str, Any]]]:
         """Run several SELECTs in one round trip (pipelined)."""
+        if self.over_http:
+            # One request either way; the pipeline was an optimisation, not a guarantee.
+            return self.http.batch(list(queries), isolation="ReadCommitted")
         with self.pool.connection() as c:
             with c.pipeline():
                 curs = [c.execute(sql, params) for sql, params in queries]
@@ -90,6 +149,20 @@ class Database:
 
         Returns rowcounts per statement, or (fetch=True) the RETURNING rows of every statement.
         """
+        if self.over_http:
+            # Flattened into one transactional request: executemany becomes one entry per row, and
+            # the whole thing still commits together or not at all.
+            flat = [(sql, params) for sql, rows in statements for params in ([None] if rows is None else rows)]
+            got = self.http.batch(flat)
+            if fetch:
+                return [r for rows in got for r in rows]
+            out, i = [], 0
+            for _sql, rows in statements:
+                n = 1 if rows is None else len(rows)
+                out.append(sum(len(r) for r in got[i:i + n]) or n)
+                i += n
+            return out
+
         per_statement: list[list[Any]] = []
         with self.pool.connection() as c, c.pipeline():
             for sql, rows in statements:
@@ -105,6 +178,8 @@ class Database:
         return [sum(max(cur.rowcount, 0) for cur in curs) for curs in per_statement]
 
     def _exec(self, sql: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
+        if self.over_http:
+            return self.http.execute(sql, params)
         with self.pool.connection() as c:
             cur = c.execute(sql, params)
             return cur.fetchall() if cur.description else []
