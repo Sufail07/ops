@@ -73,14 +73,39 @@ def build_slip_alerts(impacts: list[Impact], graph: TaskGraph, after: Analysis) 
                 why = "; ".join(st.reasons)
                 if why:
                     line += f"\n   Because: {why}."
-            chain = [graph.tasks[i].title for i in imp.path_to_goal]
+            # path_to_goal starts with this task, which the line above already named. Rendering
+            # it here produced "Puts at risk: “this task”" -- a task reported as endangering
+            # itself -- whenever nothing depended on it and it had no goal. Say nothing instead.
             goal = graph.goals.get(imp.goal_id) if imp.goal_id else None
-            tail = f" → Goal “{goal.name}” (target {_d(goal.target_date)})" if goal else ""
-            line += f"\n   Puts at risk: {' → '.join(f'“{c}”' for c in chain)}{tail}"
+            at_risk = [f'“{graph.tasks[i].title}”' for i in imp.path_to_goal[1:]]
+            if goal:
+                at_risk.append(f"Goal “{goal.name}” (target {_d(goal.target_date)})")
+            if at_risk:
+                line += f"\n   Puts at risk: {' → '.join(at_risk)}"
             lines.append(line)
         who = owner or "Team lead"
-        header = f"Heads up, {who}: a delay upstream affects {'your task' if len(imps) == 1 else f'{len(imps)} of your tasks'}."
-        footer = "Suggested next step: talk to the owner of the slipped task, then confirm a new date. Nothing was changed automatically."
+        # Most slips arrive from upstream, but a task can also simply run out of room on its
+        # own. Saying "a delay upstream" when nothing upstream moved sends someone looking for
+        # a cause that does not exist, and teaches them to distrust the next alert.
+        upstream = [i for i in imps if i.cause_chain[0] != i.task_id]
+        late = [i for i in imps if i.new_delay > 0]
+        what = "your task" if len(imps) == 1 else f"{len(imps)} of your tasks"
+        verb = "is" if len(imps) == 1 else "are"
+        if len(upstream) == len(imps):
+            lead = f"a delay upstream affects {what}"
+        elif len(late) == len(imps):
+            lead = f"{what} {verb} running late"
+        elif not late:
+            lead = f"{what} {verb} running out of slack"
+        else:
+            lead = f"{what} {verb} at risk"        # a mix; the lines below say which is which
+        header = f"Heads up, {who}: {lead}."
+        # The same honesty as the header: there is no "owner of the slipped task" to talk to
+        # when nothing slipped and the date is simply too tight for the work.
+        footer = ("Suggested next step: talk to the owner of the slipped task, then confirm a new date."
+                  if upstream else
+                  "Suggested next step: confirm the date is still right, or move it.")
+        footer += " Nothing was changed automatically."
         items = tuple(AlertItem(i.task_id, ln, ("Slipping",), graph.tasks[i.task_id].title) for i, ln in zip(imps, lines))
         alerts.append(Alert(owner, severity, "\n".join([header, *lines, footer]), tuple(i.task_id for i in imps),
                             kind="slip", items=items))

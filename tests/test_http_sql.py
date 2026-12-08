@@ -106,11 +106,64 @@ def test_an_extraction_saved_over_http_reads_back_the_same(both, db):
     assert "mtg-http" in sock.load_extraction_state()[2]
 
 
-# ----- the guarantees HTTP cannot keep -------------------------------------------------------------
-def test_an_advisory_lock_over_http_refuses_instead_of_pretending(both, db):
-    """try_lock stops two polls double-alerting. A stateless connection cannot hold one, and
-    quietly returning True would mean the guarantee is gone while every caller believes it holds."""
+# ----- the mutex, without a session ---------------------------------------------------------------
+def test_only_one_holder_at_a_time_over_http(both, db):
+    """The guarantee the advisory lock provides, provided by a lease instead. Two polls running at
+    once would alert everybody twice about the same slip."""
     _sock, http = both
-    with pytest.raises(RuntimeError, match="needs a real Postgres session"):
-        with http.try_lock("notion_sync:team"):
-            pass
+    other = Database(http.url, transport="http")
+    try:
+        with http.try_lock("sync:team") as mine:
+            assert mine
+            with other.try_lock("sync:team") as theirs:
+                assert not theirs, "a second holder got the same lock"
+        with other.try_lock("sync:team") as after:
+            assert after, "the lock should be free once the first holder is done"
+    finally:
+        other.close()
+
+
+def test_an_expired_lease_can_be_taken_over(both, db):
+    """The cost of not having a session: a run that dies cannot release, so the lock has to time
+    out instead. With no expiry, one crash would wedge the poll permanently."""
+    _sock, http = both
+    with http.try_lock("sync:stale", ttl_seconds=-1):     # already expired on acquisition
+        other = Database(http.url, transport="http")
+        try:
+            with other.try_lock("sync:stale") as got:
+                assert got, "an expired lease should be claimable"
+        finally:
+            other.close()
+
+
+def test_a_late_run_cannot_release_a_lock_somebody_else_now_holds(both, db):
+    """The subtle one, and the reason release is scoped to a holder.
+
+    A slow run whose lease expired must not delete the lock a different run has since taken. If it
+    could, a third run would then acquire it too and two syncs would overlap -- the exact thing
+    this lock exists to prevent, reintroduced by the cleanup.
+
+    The second holder is taken out directly rather than with a context manager, so it is still
+    holding when the first holder's release runs.
+    """
+    _sock, http = both
+    try:
+        with http.try_lock("sync:handover", ttl_seconds=-1):     # expired the moment it is taken
+            taken = http._exec(Database._LEASE_SQL, ("sync:handover", "somebody-else", 300))
+            assert taken, "an expired lease should be claimable by another run"
+        # the first holder's release has now run
+        held = http._exec("SELECT holder FROM locks WHERE name = 'sync:handover'")
+        assert held and held[0]["holder"] == "somebody-else", \
+            "the first holder deleted a lease it no longer owned"
+    finally:
+        http._exec("DELETE FROM locks WHERE name = 'sync:handover'")
+
+
+def test_both_transports_exclude_each_other_is_not_claimed(both, db):
+    """Worth stating plainly: a socket advisory lock and a lease row are different mechanisms and
+    do NOT exclude one another. That is safe only because exactly one scheduler runs the poll --
+    if a laptop and the scheduled task both polled, they could overlap."""
+    sock, http = both
+    with sock.try_lock("sync:mixed") as a, http.try_lock("sync:mixed") as b:
+        assert a and b      # documents the limitation rather than hiding it
+    http._exec("DELETE FROM locks WHERE name='sync:mixed'")

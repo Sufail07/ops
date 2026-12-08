@@ -139,3 +139,50 @@ def test_goal_with_no_tasks_is_not_reported_healthy():
     g = TaskGraph(chain(), [GOAL, Goal("g2", "Empty", 3, None)])
     h = g.goal_health("g2", g.analyze(TODAY))
     assert h.status == "no_tasks"
+
+
+# ----- what the alert actually says -------------------------------------------------------------
+# Both of these were live defects: the first real alert a person read said "a delay upstream" when
+# nothing upstream had moved, and offered to put a task at risk of itself. An alert that describes
+# a cause that does not exist is worse than no alert, because the next true one is not believed.
+def lone_task(title="Complete admissions", due=date(2027, 1, 8)):
+    """A brand-new task: no goal, nothing depending on it, no prior snapshot to compare against.
+
+    This is the ordinary case straight out of a meeting, and it is always at_risk -- a task with no
+    dependents projects to finish exactly on its due date, so its slack is zero by construction.
+    """
+    after = TaskGraph([Task("X", title, None, due, 4)], [])
+    ib = after.analyze(TODAY)
+    return build_slip_alerts(slip_impacts({}, ib, after), after, ib)[0]
+
+
+def test_a_lone_task_is_not_told_it_puts_itself_at_risk():
+    """path_to_goal starts with the task itself, so an unlinked task used to render
+    'Puts at risk: “itself”'. With nothing downstream and no goal there is nothing to say."""
+    assert "Puts at risk" not in lone_task().text
+
+
+def test_the_header_does_not_blame_upstream_when_nothing_upstream_moved():
+    a = lone_task()
+    assert "delay upstream" not in a.text
+    assert "running out of slack" in a.text
+    # and it does not send the reader looking for an owner of a task that never slipped
+    assert "slipped task" not in a.text
+
+
+def test_an_upstream_slip_still_says_upstream():
+    """The other half: the fix must not mute the case the wording was written for."""
+    before = TaskGraph(chain(), [GOAL])
+    after = TaskGraph(chain(a_due=date(2026, 12, 20)), [GOAL])
+    ia, ib = before.analyze(TODAY), after.analyze(TODAY)
+    dev = next(a for a in build_slip_alerts(slip_impacts(ia, ib, after), after, ib) if a.owner == "Dev")
+    assert "a delay upstream affects your task" in dev.text
+    assert "slipped task" in dev.text
+    # D is last before the goal, so the chain is empty and only the goal remains
+    assert "Puts at risk: Goal “Q1 launch”" in dev.text
+
+
+def test_a_task_late_on_its_own_is_called_late_not_upstream():
+    a = lone_task(due=date(2026, 11, 20))       # already overdue, so it projects past its date
+    assert "delay upstream" not in a.text
+    assert "running late" in a.text

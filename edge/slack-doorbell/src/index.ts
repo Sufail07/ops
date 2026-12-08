@@ -161,7 +161,7 @@ async function recallDoor(req: Request, env: Env, ctx: ExecutionContext): Promis
   })
   // bot.done and the other lifecycle chatter are recorded but need no work, and every fire is a
   // whole cloud session. Waking one to be told there is nothing to do is pure cost.
-  if (NEEDS_WORK.has(event)) ctx.waitUntil(fireRoutine(env, event))
+  if (NEEDS_WORK.has(event)) ctx.waitUntil(fireRoutine(env, `A ${event} webhook arrived.`))
   return new Response('', { status: 200 })
 }
 
@@ -229,7 +229,7 @@ async function queue(env: Env, lane: string, row: {
  * A failure here is logged and swallowed. The row is already queued, so the next fire (or a
  * scheduled run) still picks it up: the meeting is delayed, never lost.
  */
-async function fireRoutine(env: Env, event: string): Promise<void> {
+async function fireRoutine(env: Env, reason: string): Promise<void> {
   if (!env.CLAUDE_ROUTINE_TRIGGER_ID || !env.CLAUDE_ROUTINE_TOKEN) return
   try {
     const res = await fetch(
@@ -245,7 +245,7 @@ async function fireRoutine(env: Env, event: string): Promise<void> {
         // Only the event name, which came from a signature-verified payload. No ids and nothing
         // a participant said: the routine reads `text` as untrusted input, and it does the same
         // work regardless, so there is nothing to gain by widening what travels here.
-        body: JSON.stringify({ text: `A ${event} webhook arrived. Run the meeting flow.` }),
+        body: JSON.stringify({ text: `${reason} Run the flow.` }),
       },
     )
     if (!res.ok) console.error('routine fire failed', res.status, (await res.text()).slice(0, 200))
@@ -333,7 +333,8 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
           payload: Object.fromEntries(form), responseUrl: form.get('response_url'),
           channel: form.get('channel_id'),
         })
-          return ACK('Working on it…')
+        ctx.waitUntil(fireRoutine(env, 'A slash command was used and is queued.'))
+        return ACK('Working on it…')
       }
     }
 
@@ -341,6 +342,7 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
       await queue(env, body.view?.private_metadata_lane || 'team', {
         kind: 'view_submission', user: body.user.id, actionId: null, payload: body,
       })
+      ctx.waitUntil(fireRoutine(env, 'A Slack form was submitted and is queued.'))
       return new Response('', { status: 200 })   // closes the modal
     }
 
@@ -362,6 +364,7 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
         kind: 'block_actions', user: body.user.id, actionId: action?.action_id, payload: body,
         responseUrl: body.response_url, channel: body.channel?.id, ts: body.message?.ts,
       })
+      ctx.waitUntil(fireRoutine(env, 'A Slack button was pressed and is queued.'))
       return ACK('✓ Recording…')
     }
 

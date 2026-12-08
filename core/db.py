@@ -11,6 +11,7 @@ import contextlib
 import logging
 import os
 import zlib
+from uuid import uuid4
 from datetime import date, datetime
 from typing import Any, Iterable, Sequence
 
@@ -62,9 +63,10 @@ class Database:
     egress carries only HTTP, so a connection to 5432 is accepted and then closed -- identically
     on a restricted and an unrestricted network, which is how we know no allowlist fixes it.
 
-    The fallback is narrow on purpose. try_lock and the outbox's FOR UPDATE SKIP LOCKED cannot
-    work without a session, and both exist to stop two runs doing the same work twice; a process
-    on HTTP raises rather than silently losing them. See core/http_sql.py.
+    The fallback is narrower than it first appears. The outbox's FOR UPDATE SKIP LOCKED needs no
+    session at all -- it sits inside a single statement, which is its own transaction -- and
+    try_lock falls back to a lease row that provides the same mutual exclusion with a weaker
+    release guarantee. See core/http_sql.py and try_lock below.
     """
 
     def __init__(self, url: str, *, min_size: int = 1, max_size: int = 5, transport: str | None = None):
@@ -102,23 +104,46 @@ class Database:
     def over_http(self) -> bool:
         return self.http is not None
 
-    def _no_socket(self, what: str) -> RuntimeError:
-        return RuntimeError(
-            f"{what} needs a real Postgres session and this process only has HTTP. It guards "
-            f"against two runs doing the same work twice, so it fails rather than being skipped.")
-
     def close(self) -> None:
         if self.pool is not None:
             self.pool.close()
         if self.http is not None:
             self.http.close()
 
+    # Acquires only when the row is absent, or the previous lease has expired. The WHERE on the
+    # DO UPDATE is what makes that atomic: without it, every caller would "take" the lock.
+    _LEASE_SQL = """INSERT INTO locks(name, holder, expires_at)
+                    VALUES (%s, %s, now() + make_interval(secs => %s))
+                    ON CONFLICT (name) DO UPDATE
+                       SET holder = EXCLUDED.holder, acquired_at = now(), expires_at = EXCLUDED.expires_at
+                     WHERE locks.expires_at < now()
+                    RETURNING holder"""
+
     @contextlib.contextmanager
-    def try_lock(self, name: str):
-        """Session advisory lock: yields True if we got it, False if another worker holds it. Prevents two
-        Notion syncs (poll + a Slack click) from running at once and double-alerting."""
+    def try_lock(self, name: str, ttl_seconds: float = 300):
+        """Yields True if we got the lock, False if someone else holds it.
+
+        Stops two Notion syncs (the poll and a Slack click) running at once and double-alerting.
+
+        Over a socket this is a session advisory lock: free, and released the instant the
+        connection drops. Over HTTP there is no session to attach one to, so it falls back to a
+        lease row -- same mutual exclusion, but a process that dies holds the lock until the lease
+        expires instead of releasing it immediately. `ttl_seconds` therefore has to outlast the
+        work it guards; a lease that expires mid-sync would let a second run start alongside the
+        first, which is the exact thing this prevents.
+        """
         if self.over_http:
-            raise self._no_socket("an advisory lock")
+            holder = uuid4().hex     # per acquisition, so only this run can release it
+            got = bool(self._exec(self._LEASE_SQL, (name, holder, ttl_seconds)))
+            try:
+                yield got
+            finally:
+                if got:
+                    # Scoped to our holder: a slow run returning after its lease expired must not
+                    # delete the lock a different run has since taken.
+                    self._exec("DELETE FROM locks WHERE name = %s AND holder = %s", (name, holder))
+            return
+
         key = zlib.crc32(name.encode())
         with self.pool.connection() as c:
             got = c.execute("SELECT pg_try_advisory_lock(%s) AS got", (key,)).fetchone()["got"]
