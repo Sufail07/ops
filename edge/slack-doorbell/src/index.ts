@@ -30,13 +30,25 @@ export interface Env {
   TEAM_UPLOAD_CHANNELS?: string
   FOUNDER_UPLOAD_CHANNELS?: string
   FOUNDER_CALENDAR_ID?: string
-  GITHUB_TOKEN?: string
-  GITHUB_REPO?: string           // "owner/name"
+  // The Claude routine that does the work. The Worker cannot run Python; this is how a meeting
+  // that just ended becomes a Notion page without anybody typing a command.
+  CLAUDE_ROUTINE_TRIGGER_ID?: string
+  CLAUDE_ROUTINE_TOKEN?: string
   DISPATCH_KV?: KVNamespace
 }
 
 const REPLAY_WINDOW_S = 60 * 5
-const DISPATCH_EVERY_S = 300
+
+// Events whose arrival means there is something for the routine to do. Everything else is still
+// queued -- the drain records it -- but does not justify waking a session.
+const NEEDS_WORK = new Set([
+  'recording.done',       // -> ask for a transcript
+  'transcript.done',      // -> write the Notion page
+  'recording.failed',     // -> tell somebody the meeting was lost
+  'transcript.failed',
+  'bot.fatal',
+  'calendar.sync_events', // -> schedule or unschedule bots
+])
 
 /** Constant-time compare: a `===` on a signature leaks timing. */
 function sameSignature(a: string, b: string): boolean {
@@ -140,13 +152,16 @@ async function recallDoor(req: Request, env: Env, ctx: ExecutionContext): Promis
   const founderCal = env.FOUNDER_CALENDAR_ID && data.calendar_id === env.FOUNDER_CALENDAR_ID
   const lane = stamped === 'founder' || founderCal ? 'founder' : 'team'
 
+  const event = String(body.event ?? 'unknown')
   await queueMeeting(env, lane, {
     source: 'recall',
-    event: String(body.event ?? 'unknown'),
+    event,
     eventId: req.headers.get('webhook-id') ?? req.headers.get('svix-id') ?? crypto.randomUUID(),
     payload: body,
   })
-  ctx.waitUntil(requestDrain(env))
+  // bot.done and the other lifecycle chatter are recorded but need no work, and every fire is a
+  // whole cloud session. Waking one to be told there is nothing to do is pure cost.
+  if (NEEDS_WORK.has(event)) ctx.waitUntil(fireRoutine(env, event))
   return new Response('', { status: 200 })
 }
 
@@ -200,27 +215,43 @@ async function queue(env: Env, lane: string, row: {
 }
 
 /**
- * Ask GitHub Actions to drain, at most once every few minutes.
+ * Wake the Claude routine that does the actual work.
  *
- * Every dispatch is a billed Actions minute, so firing per click would make a busy afternoon cost
- * more than hosting would have. The debounce is a cost control, not a correctness one: if KV fails
- * or the dispatch is skipped, the scheduled tick still drains. Clicks arrive late, never lost.
+ * The Worker verifies and queues; it cannot run the Python that talks to Recall, Notion and
+ * Postgres. Firing the routine is what closes that gap, so a meeting that ended a minute ago
+ * becomes a Notion page without anybody running a command.
+ *
+ * Deliberately NOT debounced. Recall's post-meeting flow is two events a minute apart --
+ * recording.done asks for a transcript, transcript.done writes the page -- and a debounce wide
+ * enough to be useful would swallow the second one, leaving the transcript finished and never
+ * collected. These events are two per meeting, not a stream.
+ *
+ * A failure here is logged and swallowed. The row is already queued, so the next fire (or a
+ * scheduled run) still picks it up: the meeting is delayed, never lost.
  */
-async function requestDrain(env: Env): Promise<void> {
-  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) return
-  if (env.DISPATCH_KV) {
-    if (await env.DISPATCH_KV.get('last-dispatch')) return
-    await env.DISPATCH_KV.put('last-dispatch', '1', { expirationTtl: DISPATCH_EVERY_S })
+async function fireRoutine(env: Env, event: string): Promise<void> {
+  if (!env.CLAUDE_ROUTINE_TRIGGER_ID || !env.CLAUDE_ROUTINE_TOKEN) return
+  try {
+    const res = await fetch(
+      `https://api.anthropic.com/v1/claude_code/routines/${env.CLAUDE_ROUTINE_TRIGGER_ID}/fire`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.CLAUDE_ROUTINE_TOKEN}`,
+          'anthropic-beta': 'experimental-cc-routine-2026-04-01',
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json',
+        },
+        // Only the event name, which came from a signature-verified payload. No ids and nothing
+        // a participant said: the routine reads `text` as untrusted input, and it does the same
+        // work regardless, so there is nothing to gain by widening what travels here.
+        body: JSON.stringify({ text: `A ${event} webhook arrived. Run the meeting flow.` }),
+      },
+    )
+    if (!res.ok) console.error('routine fire failed', res.status, (await res.text()).slice(0, 200))
+  } catch (e) {
+    console.error('routine fire failed', e)
   }
-  await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/dispatches`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'ops-brain-doorbell',
-    },
-    body: JSON.stringify({ event_type: 'slack-click' }),
-  })
 }
 
 /** The Slipping form. Static on purpose: building it needs no database, which is what lets it open
@@ -287,8 +318,7 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
             source: 'slack', event: 'file_shared',
             eventId: body.event_id ?? `${ev.file_id}:${ev.event_ts}`, payload: body,
           })
-          ctx.waitUntil(requestDrain(env))
-        }
+            }
         return new Response('', { status: 200 })
       }
     } else {
@@ -303,8 +333,7 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
           payload: Object.fromEntries(form), responseUrl: form.get('response_url'),
           channel: form.get('channel_id'),
         })
-        ctx.waitUntil(requestDrain(env))
-        return ACK('Working on it…')
+          return ACK('Working on it…')
       }
     }
 
@@ -312,7 +341,6 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
       await queue(env, body.view?.private_metadata_lane || 'team', {
         kind: 'view_submission', user: body.user.id, actionId: null, payload: body,
       })
-      ctx.waitUntil(requestDrain(env))
       return new Response('', { status: 200 })   // closes the modal
     }
 
@@ -334,7 +362,6 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
         kind: 'block_actions', user: body.user.id, actionId: action?.action_id, payload: body,
         responseUrl: body.response_url, channel: body.channel?.id, ts: body.message?.ts,
       })
-      ctx.waitUntil(requestDrain(env))
       return ACK('✓ Recording…')
     }
 

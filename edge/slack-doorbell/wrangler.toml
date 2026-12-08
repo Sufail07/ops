@@ -3,16 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Debounce state for the GitHub dispatch. Create it once:
-#   wrangler kv namespace create DISPATCH_KV
-# then paste the id below. Without it every click dispatches, which costs a billed Actions minute
-# each -- the Worker still works, it is just expensive.
-# [[kv_namespaces]]
-# binding = "DISPATCH_KV"
-# id = "..."
 
 [vars]
-GITHUB_REPO = "Sufail07/ops"
 # Which Slack channels accept a dropped recording, and into which lane. Channel ids are not
 # secrets. Python re-derives the same mapping from settings and refuses a row that disagrees,
 # so these two lists must stay in step with MEETING_UPLOAD_CHANNELS / FOUNDER_MEETING_UPLOAD_CHANNELS.
@@ -25,10 +17,13 @@ GITHUB_REPO = "Sufail07/ops"
 #   SLACK_BOT_TOKEN         xoxb-..., needed only to open the Slipping modal
 #   DATABASE_URL            team lane, as the INSERT-only doorbell role
 #   FOUNDER_DATABASE_URL    founder lane, same
-#   GITHUB_TOKEN            a fine-grained PAT with Contents: read & write on this repo only
 #   RECALL_WEBHOOK_SECRET   whsec_..., the WORKSPACE verification secret from
 #                           Developers -> API Keys & Secrets -> Create Workspace Secret.
 #                           NOT the per-endpoint secret the webhooks page also shows: for
 #                           accounts created on or after 2025-12-15 that one is the wrong
 #                           key and every signature check fails silently.
 #   SONIOX_CALLBACK_SECRET  any value; Soniox echoes it back as the Authorization header
+#   CLAUDE_ROUTINE_TRIGGER_ID  trig_..., from the Fire URL at claude.ai/code/routines
+#   CLAUDE_ROUTINE_TOKEN       the token shown beside it. Firing this routine is the only
+#                              reason a finished meeting becomes a Notion page without
+#                              somebody running a command.
