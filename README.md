@@ -74,6 +74,10 @@ cp .env.example .env                    # then fill it in; never commit .env
 | `SLACK_OAUTH_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_ALERTS_CHANNEL` | Bot token, app-level token, alerts channel id |
 | `ADMIN_TOKEN` | Bearer token for `/admin/*`. Unset means the admin API is disabled. |
 | `NOTION_WEBHOOK_SECRET` | Only if you run a public webhook; unset means the webhook refuses everything |
+| `FOUNDER_DATABASE_URL`, `FOUNDER_DATABASE_URL_UNPOOLED` | The founder lane's **separate** Postgres database. See [Lanes](#lanes). |
+| `NOTION_FOUNDER_PAT` | A **second** Notion integration, shared only with the three founder databases |
+| `NOTION_FOUNDER_TASKS_DS`, `NOTION_FOUNDER_PROJECTS_DS`, `NOTION_FOUNDER_MEETINGS_DS` | Data-source ids of the founder databases |
+| `FOUNDER_SLACK_IDS` | Comma-separated Slack user ids. These people, and nobody else, approve founder work. |
 | `RUN_WORKER`, `RUN_SLACK` | Set to `false` to stop the job worker / Slack connection starting inside the API process |
 | `TIMEZONE`, `WORK_START`, `WORK_END` | Working hours for follow-ups (default Asia/Kolkata, 09:30–18:30, Mon–Sat) |
 
@@ -134,7 +138,7 @@ Until someone is marked a lead, any linked person can approve (a bootstrap rule)
 | 5 min | `reconcile_poll`: sync Notion, alert on slips, write back Ops columns, extract new meeting notes (last 14 days), send due follow-ups |
 | 1 min | `sweep_outbox`: resend any alert or approval card that was saved but not delivered |
 | 15 min | `followup_tick` |
-| daily 09:00 IST | `daily_plan_cron`: priority snapshot |
+| daily 09:00 IST | `daily_plan_cron`: priority snapshot, then DM each owner their own ranked list (and each lead a team roll-up). Skipped on non-working days |
 
 **HTTP** (all `/admin/*` need `Authorization: Bearer $ADMIN_TOKEN`)
 
@@ -147,7 +151,56 @@ Until someone is marked a lead, any linked person can approve (a bootstrap rule)
 | `GET /admin/goals`, `GET /admin/tasks/{id}/why` | Goal health; why a task ranks where it does |
 | `GET /admin/outbox`, `POST /admin/sweep` | Alert queue health; resend now |
 | `POST /admin/followup-tick`, `POST /admin/snapshot` | Run follow-ups; load tasks directly (testing without Notion) |
+| `POST /admin/digest` | Send the morning digest now. `?dry=true` returns what would be sent, and sends nothing |
 | `POST /admin/slack/test`, `POST /admin/slack/link` | Post a test message; (re)link Slack users to people |
+
+## Lanes
+
+Ops Brain runs the same engine over two populations that never meet.
+
+| | `team` | `founder` |
+| --- | --- | --- |
+| Notion | the three shared databases | three separate ones, a separate integration |
+| Postgres | `DATABASE_URL` | `FOUNDER_DATABASE_URL` — a different database |
+| Slack | DMs, with the alerts channel as a fallback | DMs to founders only; **never** a channel |
+| Approval | a lead (or anyone, if no lead is set) | only `FOUNDER_SLACK_IDS`; `is_lead` grants nothing |
+
+Pay, hiring, performance and fundraising cannot be allowed into the shared databases, and Notion has
+no row-level permissions — an integration granted a database can read every row in it. So the
+boundary is not a column or a filter: it is a second key and a second database, and the team path
+holds neither. `core/db.py`, the graph engine, the priority engine and `core/digest.py` know nothing
+about lanes.
+
+The founder lane is built only when **all six** settings above are present, `FOUNDER_SLACK_IDS`
+included. An empty approver list does not mean "anyone": `is_approver` falls open when no lead
+exists, so a lane without approvers would hand founder approval to every linked user. It is refused
+instead.
+
+```bash
+python scripts/migrate_all.py            # migrate every lane; never run alembic directly
+python scripts/prove_lane_isolation.py   # Notion must REFUSE the team key on founder pages
+```
+
+Run the second one before any real founder meeting is recorded, and again whenever the Notion
+connections change. It fails loudly if the team key can reach founder data, if the founder key
+cannot reach it, or if both lanes point at the same database.
+
+## Running it without a server
+
+`scripts/tick.py` does one scheduled job and exits, so Ops Brain can run from GitHub Actions, a
+Claude cloud task or any cron, with nothing of ours hosted:
+
+```bash
+python scripts/tick.py            # sync, alert, extract, follow-ups, sweep -- every lane
+python scripts/tick.py --digest   # the morning message (skips non-working days)
+```
+
+`.github/workflows/` has both jobs ready to run; they need the repository secrets listed in
+**[docs/running-without-a-server.md](docs/running-without-a-server.md)**.
+
+**Read that document before choosing this.** The cost is not latency — it is that *every Slack
+button stops working*, including both approval flows and `/ops`. Outgoing messages still arrive;
+nothing can come back. Hosting the process keeps all of it and is one container with no public URL.
 
 ## Configuration beyond `.env`
 
@@ -161,7 +214,8 @@ Until someone is marked a lead, any linked person can approve (a bootstrap rule)
 core/
   app.py            FastAPI app: health, webhook, admin; starts the worker and Slack
   jobs.py, queue.py Procrastinate jobs and app
-  poll.py           one poll cycle (sync, extract, follow-ups, sweep)
+  lane.py           a lane: one Notion key, one database, one Slack audience (team / founder)
+  poll.py           one poll cycle per lane (sync, extract, follow-ups, sweep)
   services.py       slip alerts, outbox delivery and sweeper, follow-up tick, change preview
   db.py             all SQL (batched, pipelined)
   graph/            dependency graph: projected finish, slack, risk, goal health
@@ -173,10 +227,12 @@ core/
   gateway.py        the single path to every model (LiteLLM)
 config/             model routing and prompts
 migrations/         Alembic (0001 core, 0002 follow-ups, 0003 notion sync, 0004 alert outbox)
-scripts/            demo.py, set_lead.py, init_queue.py, bench_db.py, make_build_plan_pdf.py
+scripts/            demo.py, set_lead.py, init_queue.py, bench_db.py, tick.py,
+                    migrate_all.py, prove_lane_isolation.py, make_build_plan_pdf.py
+.github/workflows/  tick.yml and digest.yml -- the no-server path
 demo/               sample meeting note and a recorded model reply
 docs/               build plan (PDF), Loom script, core-service plan
-tests/              114 tests
+tests/              148 tests
 ```
 
 ## Testing

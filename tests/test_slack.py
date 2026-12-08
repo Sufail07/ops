@@ -94,8 +94,21 @@ def test_proposals_card_shows_flags_and_hides_buttons_once_decided():
                          "evidence_quote": "x", "goal_id": "g1"}},
             {"local_id": "t2", "status": "Approved", "decided_by": "Asha", "payload": {"title": "Done one", "due": "2026-12-05"}}]
     text = json.dumps(B.proposals_card("m1", "Weekly", rows, {"g1": "Q1 launch"}))
-    assert "owner?" in text and "Q1 launch" in text and "ops_prop_approve:m1|t1" in text
-    assert "ops_prop_approve:m1|t2" not in text and "Created in Notion" in text
+    assert "owner?" in text and "Q1 launch" in text and "ops_prop_approve:team:m1|t1" in text
+    assert "ops_prop_approve:team:m1|t2" not in text and "Created in Notion" in text
+    # The lane rides in the action_id because the edge doorbell has nothing else to route on.
+    assert "ops_prop_approve:founder:m1|t1" in json.dumps(
+        B.proposals_card("m1", "Weekly", rows, {"g1": "Q1 launch"}, lane="founder"))
+
+
+def test_action_ids_round_trip_and_tolerate_the_pre_lane_format():
+    assert B.parse_action_id("ops_done:team:abc-123") == ("done", "team", "abc-123")
+    assert B.parse_action_id("ops_prop_approve:founder:m1|t1") == ("prop_approve", "founder", "m1|t1")
+    # Buttons posted before the lane existed are still sitting in Slack history.
+    assert B.parse_action_id("ops_done:abc-123") == ("done", "team", "abc-123")
+    assert B.parse_action_id("ops_dc_approve:m1|t1") == ("dc_approve", "team", "m1|t1")
+    # A task id that happens to start with a lane-looking word is not mistaken for one.
+    assert B.parse_action_id("ops_done:teamwork-123") == ("done", "team", "teamwork-123")
 
 
 # ---------------------------------------------------------------- notifier
@@ -116,6 +129,29 @@ def test_dm_to_linked_owner_else_channel(db):
     c.reset_mock()
     n.send(Alert(None, "off_track", "cycle\nb", (), "system"))   # no owner -> channel
     assert c.chat_postMessage.call_args.kwargs["channel"] == "C-ALERTS"
+
+
+def test_owner_is_matched_by_alias_and_regardless_of_case(db):
+    """Notion display names drift from Slack ones. An unmatched owner is not a no-op: their whole
+    list goes to their lead instead of to them, silently, every morning."""
+    db.upsert_people([Person("p-meera", "Meera Shah", ("Meera", "meera.s"), slack_user_id="U-MEERA")])
+    c = slack()
+    n = SlackNotifier(db, "xoxb", "C-ALERTS", c, people_ttl=0)
+    for owner in ("Meera Shah", "Meera", "meera.s", "MEERA SHAH", "mEeRa"):
+        c.reset_mock()
+        n.send(Alert(owner, "info", "h\nb", (), "system"))
+        assert c.chat_postMessage.call_args.kwargs["channel"] == "U-MEERA", owner
+    c.reset_mock()
+    n.send(Alert("Someone Else", "info", "h\nb", (), "system"))   # still no false positives
+    assert c.chat_postMessage.call_args.kwargs["channel"] == "C-ALERTS"
+
+
+def test_an_exact_name_beats_someone_elses_alias(db):
+    db.upsert_people([Person("p-1", "Sam", slack_user_id="U-SAM"),
+                      Person("p-2", "Samira", ("Sam",), slack_user_id="U-SAMIRA")])
+    c = slack()
+    SlackNotifier(db, "xoxb", "C-ALERTS", c, people_ttl=0).send(Alert("Sam", "info", "h\nb", (), "system"))
+    assert c.chat_postMessage.call_args.kwargs["channel"] == "U-SAM"
 
 
 def test_dm_failure_falls_back_to_channel_and_total_failure_raises(db):

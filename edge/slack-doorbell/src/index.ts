@@ -1,0 +1,342 @@
+/**
+ * The Slack doorbell.
+ *
+ * Slack gives a Request URL three seconds to respond, and nothing that runs Ops Brain can be that
+ * URL: the graph engine, the ranking and the Notion writes all live in Python on a host that only
+ * exists when a cron says so. This Worker closes that gap and does nothing else.
+ *
+ * It verifies the signature, opens the Slipping modal (the one thing that genuinely cannot wait --
+ * a trigger_id is valid for three seconds), writes the interaction to `slack_clicks`, and acks with
+ * a placeholder. `python scripts/tick.py --drain` does the real work on the next run.
+ *
+ * It records intent; it never grants it. There is no permission check here on purpose -- every one
+ * of them runs in Python at drain time, against the lane that actually holds the row. A row written
+ * here cannot cause anything a genuine click could not.
+ *
+ * Deliberately absent: Notion, ranking, task state, any read of the database. The Postgres role it
+ * uses can INSERT into one table and nothing else.
+ */
+import { neon } from '@neondatabase/serverless'
+
+export interface Env {
+  SLACK_SIGNING_SECRET: string
+  SLACK_BOT_TOKEN: string
+  DATABASE_URL: string           // team lane, INSERT-only role
+  FOUNDER_DATABASE_URL?: string  // founder lane, same
+  RECALL_WEBHOOK_SECRET?: string // whsec_..., the WORKSPACE verification secret
+  SONIOX_CALLBACK_SECRET?: string
+  // Channel -> lane for dropped recordings, comma separated. Channel ids are not secrets, so these
+  // are plain vars; Python re-derives the same mapping and refuses a row that disagrees.
+  TEAM_UPLOAD_CHANNELS?: string
+  FOUNDER_UPLOAD_CHANNELS?: string
+  FOUNDER_CALENDAR_ID?: string
+  GITHUB_TOKEN?: string
+  GITHUB_REPO?: string           // "owner/name"
+  DISPATCH_KV?: KVNamespace
+}
+
+const REPLAY_WINDOW_S = 60 * 5
+const DISPATCH_EVERY_S = 300
+
+/** Constant-time compare: a `===` on a signature leaks timing. */
+function sameSignature(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+async function verify(req: Request, raw: string, secret: string): Promise<string | null> {
+  const ts = req.headers.get('x-slack-request-timestamp')
+  const sig = req.headers.get('x-slack-signature')
+  if (!ts || !sig) return 'missing signature headers'
+  // Without the window a captured request could be replayed forever.
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > REPLAY_WINDOW_S) return 'timestamp outside the replay window'
+
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`v0:${ts}:${raw}`))
+  const expected = 'v0=' + [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  return sameSignature(expected, sig) ? null : 'signature mismatch'
+}
+
+const b64ToBytes = (b64: string): Uint8Array =>
+  Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+
+const bytesToB64 = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes))
+
+/**
+ * Recall signs nothing like Slack does, so this cannot reuse verify() above.
+ *
+ *   headers    webhook-id / webhook-timestamp / webhook-signature  (svix-* on legacy accounts)
+ *   signed     `{id}.{timestamp}.{body}`        -- dots, where Slack uses `v0:` and colons
+ *   key        the whsec_ secret base64-DECODED -- Slack's is used as raw UTF-8
+ *   compared   base64                           -- Slack compares hex
+ *
+ * Use the WORKSPACE verification secret. The webhooks dashboard also shows a per-endpoint secret,
+ * and for accounts created on or after 2025-12-15 that one is simply the wrong key: every
+ * signature fails and the meetings never arrive.
+ *
+ * The header can carry several space-separated signatures for 24 hours after a secret rotation,
+ * so any match is a pass rather than only the first.
+ */
+async function verifyRecall(raw: string, h: Headers, secret: string | undefined): Promise<string | null> {
+  const id = h.get('webhook-id') ?? h.get('svix-id')
+  const ts = h.get('webhook-timestamp') ?? h.get('svix-timestamp')
+  const sig = h.get('webhook-signature') ?? h.get('svix-signature')
+  if (!secret) return 'no Recall verification secret is configured'
+  if (!secret.startsWith('whsec_')) return 'the verification secret is not a whsec_ value'
+  if (!id || !ts || !sig) return 'missing webhook signature headers'
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > REPLAY_WINDOW_S) return 'timestamp outside the replay window'
+
+  const key = await crypto.subtle.importKey('raw', b64ToBytes(secret.slice('whsec_'.length)),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${id}.${ts}.${raw}`))
+  const expected = bytesToB64(new Uint8Array(mac))
+  for (const versioned of sig.split(' ')) {
+    const [version, value] = versioned.split(',')
+    if (version === 'v1' && sameSignature(expected, value ?? '')) return null
+  }
+  return 'signature mismatch'
+}
+
+const csv = (v: string | undefined): string[] =>
+  (v ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+
+/** Founder first, so a channel listed in both resolves to the lane that keeps it quieter. */
+function laneForChannel(env: Env, channel: string | undefined): string | null {
+  if (!channel) return null
+  if (csv(env.FOUNDER_UPLOAD_CHANNELS).includes(channel)) return 'founder'
+  if (csv(env.TEAM_UPLOAD_CHANNELS).includes(channel)) return 'team'
+  return null
+}
+
+async function queueMeeting(env: Env, lane: string, row: {
+  source: string; event: string; eventId: string; payload: unknown
+}): Promise<void> {
+  const sql = neon(laneUrl(env, lane))
+  // Both vendors retry a delivery they believe failed; the unique index on (source, event_id)
+  // makes the retry a no-op rather than a second Notion page full of duplicate proposals.
+  await sql`
+    INSERT INTO meeting_events (source, event, event_id, payload)
+    VALUES (${row.source}, ${row.event}, ${row.eventId}, ${JSON.stringify(row.payload)})
+    ON CONFLICT DO NOTHING`
+}
+
+/**
+ * Recall's door. The lane stamped on the bot decides which queue this lands in -- but that is a
+ * hint, not a grant: Python resolves the meeting through its own `meeting_bots` row and refuses
+ * anything it cannot place.
+ */
+async function recallDoor(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const raw = await req.text()
+  const bad = await verifyRecall(raw, req.headers, env.RECALL_WEBHOOK_SECRET)
+  if (bad) return new Response(bad, { status: 401 })
+
+  const body: any = JSON.parse(raw || '{}')
+  const data = body.data ?? {}
+  const stamped = data.bot?.metadata?.lane ?? data.recording?.metadata?.lane
+  const founderCal = env.FOUNDER_CALENDAR_ID && data.calendar_id === env.FOUNDER_CALENDAR_ID
+  const lane = stamped === 'founder' || founderCal ? 'founder' : 'team'
+
+  await queueMeeting(env, lane, {
+    source: 'recall',
+    event: String(body.event ?? 'unknown'),
+    eventId: req.headers.get('webhook-id') ?? req.headers.get('svix-id') ?? crypto.randomUUID(),
+    payload: body,
+  })
+  ctx.waitUntil(requestDrain(env))
+  return new Response('', { status: 200 })
+}
+
+/**
+ * Soniox's door. Nothing is read out of the body on purpose: Soniox does not publish the shape of
+ * what it posts, and a transcript that is finished and paid for must not be stranded because we
+ * could not parse a callback. The drain polls for finished jobs regardless; this endpoint exists
+ * so the callback has somewhere to succeed rather than being retried into the void.
+ */
+async function sonioxDoor(req: Request, env: Env): Promise<Response> {
+  const offered = req.headers.get('authorization')
+  if (!env.SONIOX_CALLBACK_SECRET || offered !== env.SONIOX_CALLBACK_SECRET) {
+    return new Response('bad callback secret', { status: 401 })
+  }
+  return new Response('', { status: 200 })
+}
+
+/** `ops_done:founder:<task_id>` -> ['done', 'founder', '<task_id>']. Mirrors blocks.parse_action_id,
+ *  including tolerance for the pre-lane form still sitting in Slack history. */
+function parseActionId(raw: string): [string, string, string] {
+  const [head, ...rest] = raw.split(':')
+  const verb = head.replace(/^ops_/, '')
+  const tail = rest.join(':')
+  const [maybeLane, ...target] = tail.split(':')
+  if (target.length && (maybeLane === 'team' || maybeLane === 'founder')) {
+    return [verb, maybeLane, target.join(':')]
+  }
+  return [verb, 'team', tail]
+}
+
+function laneUrl(env: Env, lane: string): string {
+  if (lane === 'founder') {
+    if (!env.FOUNDER_DATABASE_URL) throw new Error('a founder click arrived but no founder database is configured')
+    return env.FOUNDER_DATABASE_URL
+  }
+  return env.DATABASE_URL
+}
+
+async function queue(env: Env, lane: string, row: {
+  kind: string; user: string; actionId: string | null; payload: unknown
+  responseUrl?: string | null; channel?: string | null; ts?: string | null
+}): Promise<void> {
+  const sql = neon(laneUrl(env, lane))
+  // ON CONFLICT DO NOTHING: Slack retries a delivery it believes failed, and the unique index on
+  // the payload's trigger_id makes the retry a no-op rather than a second Done.
+  await sql`
+    INSERT INTO slack_clicks (kind, slack_user_id, action_id, payload, response_url, channel_id, message_ts)
+    VALUES (${row.kind}, ${row.user}, ${row.actionId}, ${JSON.stringify(row.payload)},
+            ${row.responseUrl ?? null}, ${row.channel ?? null}, ${row.ts ?? null})
+    ON CONFLICT DO NOTHING`
+}
+
+/**
+ * Ask GitHub Actions to drain, at most once every few minutes.
+ *
+ * Every dispatch is a billed Actions minute, so firing per click would make a busy afternoon cost
+ * more than hosting would have. The debounce is a cost control, not a correctness one: if KV fails
+ * or the dispatch is skipped, the scheduled tick still drains. Clicks arrive late, never lost.
+ */
+async function requestDrain(env: Env): Promise<void> {
+  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) return
+  if (env.DISPATCH_KV) {
+    if (await env.DISPATCH_KV.get('last-dispatch')) return
+    await env.DISPATCH_KV.put('last-dispatch', '1', { expirationTtl: DISPATCH_EVERY_S })
+  }
+  await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'ops-brain-doorbell',
+    },
+    body: JSON.stringify({ event_type: 'slack-click' }),
+  })
+}
+
+/** The Slipping form. Static on purpose: building it needs no database, which is what lets it open
+ *  inside the three seconds a trigger_id lives. The task id rides in private_metadata. */
+function slipModal(taskId: string, lane: string) {
+  return {
+    type: 'modal',
+    callback_id: 'ops_slip_submit',
+    private_metadata: taskId,
+    title: { type: 'plain_text', text: 'Propose a new date' },
+    submit: { type: 'plain_text', text: 'Send for approval' },
+    blocks: [
+      { type: 'context', elements: [{ type: 'mrkdwn', text: `Nothing changes until this is approved · _${lane}_` }] },
+      { type: 'input', block_id: 'due', label: { type: 'plain_text', text: 'New due date' },
+        element: { type: 'datepicker', action_id: 'new_due' } },
+      { type: 'input', block_id: 'reason', optional: true,
+        label: { type: 'plain_text', text: 'Why?' },
+        element: { type: 'plain_text_input', action_id: 'text', multiline: true, max_length: 500 } },
+    ],
+  }
+}
+
+const ACK = (text: string) => Response.json({ replace_original: false, response_type: 'ephemeral', text })
+
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await handle(req, env, ctx)
+    } catch (e) {
+      // 500 on purpose rather than a cheerful ack: Slack retries a 5xx, so a transient database
+      // blip resolves itself. Returning 200 here would lose the click silently, and that is worse
+      // than a button that visibly did nothing.
+      console.error('doorbell failed', e)
+      return new Response(String(e), { status: 500 })
+    }
+  },
+}
+
+async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (req.method !== 'POST') return new Response('ops-brain doorbell', { status: 200 })
+
+    // Route on the path BEFORE verifying anything. verify() below demands Slack's signature
+    // headers, so without this branch every Recall delivery is rejected at the door.
+    const path = new URL(req.url).pathname
+    if (path === '/recall') return await recallDoor(req, env, ctx)
+    if (path === '/soniox') return await sonioxDoor(req, env)
+
+    const raw = await req.text()
+    const bad = await verify(req, raw, env.SLACK_SIGNING_SECRET)
+    if (bad) return new Response(bad, { status: 401 })
+
+    const ct = req.headers.get('content-type') || ''
+    let body: any
+    if (ct.includes('application/json')) {
+      body = JSON.parse(raw)
+      if (body.type === 'url_verification') return Response.json({ challenge: body.challenge })
+      if (body.type === 'event_callback') {
+        const ev = body.event ?? {}
+        // The channel decides the lane, exactly as the invited address does for a call. A
+        // recording dropped anywhere else is ignored rather than filed somewhere plausible.
+        const lane = ev.type === 'file_shared' ? laneForChannel(env, ev.channel_id ?? ev.channel) : null
+        if (lane) {
+          await queueMeeting(env, lane, {
+            source: 'slack', event: 'file_shared',
+            eventId: body.event_id ?? `${ev.file_id}:${ev.event_ts}`, payload: body,
+          })
+          ctx.waitUntil(requestDrain(env))
+        }
+        return new Response('', { status: 200 })
+      }
+    } else {
+      const form = new URLSearchParams(raw)
+      const payload = form.get('payload')
+      if (payload) {
+        body = JSON.parse(payload)
+      } else {
+        // A slash command: no payload envelope, just form fields.
+        await queue(env, 'team', {
+          kind: 'command', user: form.get('user_id') || '', actionId: form.get('command'),
+          payload: Object.fromEntries(form), responseUrl: form.get('response_url'),
+          channel: form.get('channel_id'),
+        })
+        ctx.waitUntil(requestDrain(env))
+        return ACK('Working on it…')
+      }
+    }
+
+    if (body.type === 'view_submission') {
+      await queue(env, body.view?.private_metadata_lane || 'team', {
+        kind: 'view_submission', user: body.user.id, actionId: null, payload: body,
+      })
+      ctx.waitUntil(requestDrain(env))
+      return new Response('', { status: 200 })   // closes the modal
+    }
+
+    if (body.type === 'block_actions') {
+      const action = body.actions?.[0]
+      const [verb, lane, target] = parseActionId(action?.action_id || '')
+
+      if (verb === 'slipping') {
+        // The only thing that cannot be queued: a trigger_id is valid for three seconds.
+        await fetch('https://slack.com/api/views.open', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trigger_id: body.trigger_id, view: slipModal(target, lane) }),
+        })
+        return new Response('', { status: 200 })
+      }
+
+      await queue(env, lane, {
+        kind: 'block_actions', user: body.user.id, actionId: action?.action_id, payload: body,
+        responseUrl: body.response_url, channel: body.channel?.id, ts: body.message?.ts,
+      })
+      ctx.waitUntil(requestDrain(env))
+      return ACK('✓ Recording…')
+    }
+
+    return new Response('', { status: 200 })
+  }

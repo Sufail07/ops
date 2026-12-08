@@ -92,14 +92,30 @@ def test_admin_requires_token(client, db, test_db_url):
 
 
 def test_slip_flows_through_http_queue_worker_to_alerts(client):
+    """A slip posted over HTTP reaches the right people, through the real queue and worker.
+
+    Asserted on slip alerts only, not on everything the notifier received. run_worker() drains
+    every queued job, and followup_tick is one of them -- it reads the real clock rather than the
+    `today` pinned here, so CHAIN's first task eventually becomes due-soon, then due-today, then
+    permanently overdue, and starts chasing people in the middle of this test. That is correct
+    behaviour arriving at an unhelpful moment, not a slip, and it is covered by the followups
+    tests. Filtering on kind keeps this test about the thing it is named for.
+
+    (The working-hours gate in services.followup_tick hid this for a while: outside 09:30-18:30 the
+    follow-ups are queued but not sent, so the unfiltered assertion passed at night and failed
+    during the day.)
+    """
+    def slips():
+        return [a for a in client.notifier.sent if a.kind == "slip"]
+
     r = client.post("/admin/snapshot", headers=AUTH, json={"tasks": CHAIN, "goals": [GOAL], "today": "2026-12-01"})
     assert r.json() == {"status": "queued"}
     run_worker()
-    assert client.notifier.sent == []                                   # healthy chain: quiet
+    assert slips() == []                                                # healthy chain: quiet
     slipped = [t("A", "API spec", "Rahul", "2026-12-20", 3)]
     client.post("/admin/snapshot", headers=AUTH, json={"tasks": slipped, "today": "2026-12-01"})
     run_worker()
-    assert sorted(a.owner for a in client.notifier.sent) == ["Dev", "Meera", "Priya", "Rahul"]
+    assert sorted(a.owner for a in slips()) == ["Dev", "Meera", "Priya", "Rahul"]
     goals = client.get("/admin/goals", headers=AUTH).json()
     assert goals[0]["status"] == "off_track"
     why = client.get("/admin/tasks/D/why", headers=AUTH).json()

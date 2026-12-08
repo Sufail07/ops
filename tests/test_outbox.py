@@ -10,6 +10,7 @@ from core.alerts.format import Alert, AlertItem
 from core.gateway import Gateway, Routing
 from core.models import Goal, Task
 from core.notifier import MemoryNotifier
+from core.lane import team_lane
 from core.notion.sync import extract_new_meetings, sync_notion
 from core.services import apply_snapshot, deliver_outbox, sweep
 
@@ -179,10 +180,10 @@ def test_a_meeting_card_that_failed_to_post_is_posted_later(db):
     notion.ds["M"] = [{"id": "mtg-outbox-1", "created_time": "2026-11-30T00:00:00Z", "properties": {
         "Meeting name": {"title": [{"plain_text": "Weekly sync"}]}, "Date": {"date": {"start": "2026-11-30"}}}}]
     notion.texts["mtg-outbox-1"] = "Rahul will write the API spec by 5 December for the Q1 launch goal."
-    sync_notion(db, MemoryNotifier(), notion, CFG, SYNC_TODAY)
+    sync_notion(team_lane(CFG, db, notion, MemoryNotifier()), SYNC_TODAY)
 
     # Slack is down when the note is processed: proposals are saved, the card is not posted.
-    assert extract_new_meetings(db, notion, _gateway(), CFG, SYNC_TODAY, notifier=DownNotifier()) == 1
+    assert extract_new_meetings(team_lane(CFG, db, notion, DownNotifier()), _gateway(), SYNC_TODAY) == 1
     assert db._exec("SELECT count(*) n FROM proposals WHERE card_sent_at IS NULL")[0]["n"] == 1
 
     n = MemoryNotifier()
@@ -198,8 +199,8 @@ def test_cards_that_were_already_posted_are_never_reposted(db):
     notion.ds["M"] = [{"id": "mtg-outbox-2", "created_time": "2026-11-30T00:00:00Z", "properties": {
         "Meeting name": {"title": [{"plain_text": "Weekly sync"}]}, "Date": {"date": {"start": "2026-11-30"}}}}]
     notion.texts["mtg-outbox-2"] = "Rahul will write the API spec by 5 December for the Q1 launch goal."
-    sync_notion(db, MemoryNotifier(), notion, CFG, SYNC_TODAY)
+    sync_notion(team_lane(CFG, db, notion, MemoryNotifier()), SYNC_TODAY)
     n = MemoryNotifier()
-    extract_new_meetings(db, notion, _gateway(), CFG, SYNC_TODAY, notifier=n)
+    extract_new_meetings(team_lane(CFG, db, notion, n), _gateway(), SYNC_TODAY)
     assert len(n.proposal_cards) == 1
     assert sweep(db, n, grace_seconds=0)["cards"] == 0 and len(n.proposal_cards) == 1

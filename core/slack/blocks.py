@@ -8,8 +8,10 @@ from __future__ import annotations
 from typing import Any
 
 from core.alerts.format import Alert
+from core.lane import FOUNDER, TEAM
 
 Block = dict[str, Any]
+LANES = (TEAM, FOUNDER)
 SEVERITY_ICON = {"off_track": "🔴", "at_risk": "🟠", "info": "🔔"}
 ACTION_SLUG = {"Done": "done", "On track": "on_track", "Slipping": "slipping"}
 MAX_ITEMS = 8
@@ -40,20 +42,44 @@ def button(label: str, action_id: str, value: str, style: str | None = None) -> 
     return b
 
 
-def task_actions_block(task_id: str, actions: tuple[str, ...]) -> Block:
-    els = [button(a, f"ops_{ACTION_SLUG[a]}:{task_id}", task_id, "primary" if a == "Done" else None)
+def action_id(verb: str, lane: str, target: str) -> str:
+    """`ops_done:team:<task_id>`.
+
+    The lane is in the id because the edge doorbell (edge/slack-doorbell) sees nothing else: a click
+    arrives as a page id and a user id, and the Worker has to pick a database before it can queue
+    anything. It cannot look the lane up -- it has no Notion key and no business logic.
+
+    Safe to trust: Slack HMAC-signs the whole request, and the payload is echoed back from blocks we
+    posted, so neither a third party nor the clicking user can alter it.
+    """
+    return f"ops_{verb}:{lane}:{target}"[:255]
+
+
+def parse_action_id(raw: str) -> tuple[str, str, str]:
+    """`ops_done:team:abc` -> ('done', 'team', 'abc'). Tolerates the pre-lane form `ops_done:abc`,
+    which is still sitting in Slack history on every message posted before this existed."""
+    verb, _, rest = raw.partition(":")
+    verb = verb.removeprefix("ops_")
+    head, sep, tail = rest.partition(":")
+    if sep and head in LANES:
+        return verb, head, tail
+    return verb, TEAM, rest
+
+
+def task_actions_block(task_id: str, actions: tuple[str, ...], lane: str = TEAM) -> Block:
+    els = [button(a, action_id(ACTION_SLUG[a], lane, task_id), task_id, "primary" if a == "Done" else None)
            for a in actions if a in ACTION_SLUG]
     return {"type": "actions", "block_id": f"act_{task_id}"[:255], "elements": els}
 
 
-def alert_blocks(alert: Alert) -> list[Block]:
+def alert_blocks(alert: Alert, lane: str = TEAM) -> list[Block]:
     head, _, rest = alert.text.partition("\n")
     blocks: list[Block] = [section(f"{SEVERITY_ICON.get(alert.severity, '🔔')} *{esc(head)}*")]
     if alert.items:
         for it in alert.items[:MAX_ITEMS]:
             blocks.append(section(esc(it.text), f"item_{it.task_id}"))
             if it.actions:
-                blocks.append(task_actions_block(it.task_id, it.actions))
+                blocks.append(task_actions_block(it.task_id, it.actions, lane))
         if len(alert.items) > MAX_ITEMS:
             blocks.append(context(f"…and {len(alert.items) - MAX_ITEMS} more. Use `/ops plan` to see everything."))
     elif rest:
@@ -79,7 +105,8 @@ def _fmt_due(p: dict) -> str:
     return p.get("due") or (f"{p['due_text']} (unclear)" if p.get("due_text") else "no date")
 
 
-def proposals_card(meeting_id: str, title: str, rows: list[dict], goal_names: dict[str, str]) -> list[Block]:
+def proposals_card(meeting_id: str, title: str, rows: list[dict], goal_names: dict[str, str],
+                   lane: str = TEAM) -> list[Block]:
     """rows: proposals table rows (status + payload). Decided rows show their result instead of buttons."""
     pending = [r for r in rows if r["status"] == "Proposed"]
     blocks: list[Block] = [section(f"📝 *{len(rows)} task(s) proposed from “{esc(title)}”*\n"
@@ -95,9 +122,10 @@ def proposals_card(meeting_id: str, title: str, rows: list[dict], goal_names: di
             line += "\n> " + esc(p["evidence_quote"][:200])
         blocks.append(section(line))
         if r["status"] == "Proposed":
+            key = f"{meeting_id}|{r['local_id']}"
             blocks.append({"type": "actions", "block_id": f"prop_{r['local_id']}"[:255], "elements": [
-                button("Approve", f"ops_prop_approve:{meeting_id}|{r['local_id']}", f"{meeting_id}|{r['local_id']}", "primary"),
-                button("Reject", f"ops_prop_reject:{meeting_id}|{r['local_id']}", f"{meeting_id}|{r['local_id']}")]})
+                button("Approve", action_id("prop_approve", lane, key), key, "primary"),
+                button("Reject", action_id("prop_reject", lane, key), key)]})
         else:
             who = f" by {esc(r['decided_by'])}" if r.get("decided_by") else ""
             blocks.append(context(("✅ Created in Notion" if r["status"] in ("Approved", "Edited") else "✖ Rejected") + who))
@@ -105,14 +133,15 @@ def proposals_card(meeting_id: str, title: str, rows: list[dict], goal_names: di
         blocks.append(context(f"…and {len(rows) - MAX_PROPOSALS} more are not shown here."))
     if len(pending) > 1:
         blocks.append({"type": "actions", "block_id": "prop_all", "elements": [
-            button(f"Approve all {len(pending)}", f"ops_prop_all_approve:{meeting_id}", meeting_id, "primary"),
-            button("Reject all", f"ops_prop_all_reject:{meeting_id}", meeting_id)]})
+            button(f"Approve all {len(pending)}", action_id("prop_all_approve", lane, meeting_id),
+                   meeting_id, "primary"),
+            button("Reject all", action_id("prop_all_reject", lane, meeting_id), meeting_id)]})
     return blocks
 
 
 # ----- date-change requests ---------------------------------------------------------------
 def date_change_card(meeting_id: str, local_id: str, payload: dict, preview: list[str], status: str = "Proposed",
-                     decided_by: str | None = None) -> list[Block]:
+                     decided_by: str | None = None, lane: str = TEAM) -> list[Block]:
     text = (f"📅 *Date change requested*\n“{esc(payload['title'])}”: {esc(payload.get('old_due') or 'no date')} → "
             f"*{esc(payload['new_due'])}*\nRequested by {esc(payload.get('requested_by') or '?')}")
     if payload.get("reason"):
@@ -125,8 +154,8 @@ def date_change_card(meeting_id: str, local_id: str, payload: dict, preview: lis
     key = f"{meeting_id}|{local_id}"
     if status == "Proposed":
         blocks.append({"type": "actions", "block_id": "dc_actions", "elements": [
-            button("Approve new date", f"ops_dc_approve:{key}", key, "primary"),
-            button("Reject", f"ops_dc_reject:{key}", key)]})
+            button("Approve new date", action_id("dc_approve", lane, key), key, "primary"),
+            button("Reject", action_id("dc_reject", lane, key), key)]})
     else:
         blocks.append(context(("✅ Approved and written to Notion" if status == "Approved" else "✖ Rejected")
                               + (f" by {esc(decided_by)}" if decided_by else "")))

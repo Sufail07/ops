@@ -12,14 +12,13 @@ from typing import Any
 
 from core import services
 from core.db import Database
-from core.extractor.extract import extract_proposals
+from core.extractor.extract import RawExtraction, build_messages, to_proposals
 from core.graph.engine import CycleError, TaskGraph
-from core.models import Task
-from core.notifier import Notifier
+from core.lane import Lane
+from core.models import Goal, Task
 from core.notion import mapping as m
 from core.notion.client import NotionClient
 from core.priority.engine import prioritise
-from core.settings import Settings
 
 
 @dataclass
@@ -37,11 +36,13 @@ class SyncResult:
 log = logging.getLogger("ops.sync")
 
 
-def sync_notion(db: Database, notifier: Notifier, notion: NotionClient, cfg: Settings, today: date,
-                *, writeback: bool = True) -> SyncResult:
+def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResult:
+    """Pull one lane's Notion databases into that lane's cache. Lanes never see each other's rows:
+    the data sources and the Database both come from the lane (core/lane.py)."""
+    db, notifier, notion = lane.db, lane.notifier, lane.notion
     res = SyncResult()
-    goal_pages = notion.query_all(cfg.notion_projects_ds)
-    task_pages = notion.query_all(cfg.notion_tasks_ds)
+    goal_pages = notion.query_all(lane.projects_ds)
+    task_pages = notion.query_all(lane.tasks_ds)
 
     goals = [g for p in goal_pages if (g := m.map_goal(p, res.warnings))]
     goal_ids = {g.id for g in goals}
@@ -130,14 +131,21 @@ def _write_back(db: Database, notion: NotionClient, tasks: list[Task], goals: li
     return len(done)
 
 
-def extract_new_meetings(db: Database, notion: NotionClient, gateway: Any, cfg: Settings, today: date,
-                         lookback_days: int = 14, notifier: Notifier | None = None) -> int:
-    """Run the extractor once per recent meeting note. Stores PROPOSALS only; a person approves later."""
+def pending_meeting_notes(lane: Lane, today: date, lookback_days: int = 14) -> list[dict[str, Any]]:
+    """Recent meeting notes that have not been extracted yet, with everything needed to read them.
+
+    Split out of extract_new_meetings so the reading step can happen in another process: a Claude
+    routine runs this, reads each note itself, and hands the result back to save_extraction. The
+    LiteLLM path below calls the same two halves, so the two cannot drift.
+
+    Confidential lanes read their own Meeting Notes database with their own key.
+    """
+    db, notion = lane.db, lane.notion
     since = (today - timedelta(days=lookback_days)).isoformat()
-    pages = notion.query_all(cfg.notion_meetings_ds, {"property": "Date", "date": {"on_or_after": since}})
+    pages = notion.query_all(lane.meetings_ds, {"property": m.M_DATE, "date": {"on_or_after": since}})
     goals, people_rows, extracted = db.load_extraction_state()
     people = {p.name: list(p.aliases) for p in people_rows}
-    created = 0
+    out: list[dict[str, Any]] = []
     for page in pages:
         pid = page["id"]
         if page.get("in_trash") or page.get("archived") or pid in extracted:
@@ -145,16 +153,45 @@ def extract_new_meetings(db: Database, notion: NotionClient, gateway: Any, cfg: 
         text = notion.page_text(pid)
         if len(text.strip()) < 40:
             continue  # empty or still being written; try again on the next poll
-        d = m._date(page, "Date") or m.parse_ts(page["created_time"]).date()
-        props = extract_proposals(gateway, text, d, goals, people)
-        title = m._plain(m._prop(page, "Meeting name").get("title")) or "meeting"
-        db.record_extraction(pid, [{**asdict(p), "due": str(p.due) if p.due else None, "meeting_title": title}
-                                   for p in props])
-        created += len(props)
-        if notifier is not None and props:  # ask a person to approve; nothing is created until they do
-            try:
-                notifier.send_proposals(pid, title, db.get_proposals(pid), {g.id: g.name for g in goals})
-                db.mark_card_sent(pid)
-            except Exception as e:  # noqa: BLE001  the proposals are saved; the sweeper posts the card later
-                log.warning("approval card for %s not posted yet (%s); the sweeper will retry", pid, e)
+        out.append({"lane": lane.name, "meeting_id": pid,
+                    "title": m._plain(m._prop(page, m.M_TITLE).get("title")) or "meeting",
+                    "meeting_date": (m._date(page, m.M_DATE) or m.parse_ts(page["created_time"]).date()),
+                    "text": text, "goals": [{"id": g.id, "name": g.name} for g in goals], "people": people})
+    return out
+
+
+def save_extraction(lane: Lane, note: dict[str, Any], raw: RawExtraction, *, send_card: bool = True) -> int:
+    """Validate an extraction against the deterministic rules and store it as PROPOSALS.
+
+    `raw` may come from the gateway or from a routine's agent -- it is a pydantic model either way,
+    and to_proposals applies the same checks to both: owner resolved through the alias map, dates
+    sanity-checked against the meeting date, unknown goals and unresolvable dependencies dropped,
+    cycles broken, low confidence flagged. Nothing here creates a Notion task.
+    """
+    db = lane.db
+    goals = [Goal(g["id"], g["name"]) for g in note["goals"]]
+    props = to_proposals(raw, note["meeting_date"], goals, note["people"])
+    pid, title = note["meeting_id"], note["title"]
+    db.record_extraction(pid, [{**asdict(p), "due": str(p.due) if p.due else None, "meeting_title": title}
+                               for p in props])
+    if send_card and props:  # ask a person to approve; nothing is created until they do
+        try:
+            lane.notifier.send_proposals(pid, title, db.get_proposals(pid), {g["id"]: g["name"] for g in note["goals"]})
+            db.mark_card_sent(pid)
+        except Exception as e:  # noqa: BLE001  the proposals are saved; the sweeper posts the card later
+            log.warning("approval card for %s not posted yet (%s); the sweeper will retry", pid, e)
+    return len(props)
+
+
+def extract_new_meetings(lane: Lane, gateway: Any, today: date, lookback_days: int = 14,
+                         *, send_cards: bool = True) -> int:
+    """The two halves above, joined by the model gateway. Used when no routine agent is reading --
+    local runs, CI, and as the fallback if the routine is unavailable."""
+    created = 0
+    for note in pending_meeting_notes(lane, today, lookback_days):
+        goals = [Goal(g["id"], g["name"]) for g in note["goals"]]
+        raw = gateway.call_json("extract_tasks",
+                                build_messages(note["text"], note["meeting_date"], goals, note["people"]),
+                                RawExtraction, trigger="meeting")
+        created += save_extraction(lane, note, raw, send_card=send_cards)
     return created

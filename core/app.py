@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from core import jobs, services
 from core.followups.hours import WorkingHours
 from core.graph.engine import TaskGraph
+from core.lane import TEAM
 from core.priority.engine import prioritise
 from core.queue import app as queue_app
 from core.runtime import Runtime, get_runtime, set_runtime
@@ -158,12 +159,11 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
     async def sync_now(writeback: bool = True) -> dict:
         from core.notion import sync
         rt = get_runtime()
-        if rt.notion is None:
+        if (lane := rt.team) is None:
             raise HTTPException(503, "Notion is not configured (NOTION_PAT)")
         today = WorkingHours.from_settings(cfg).local_today(datetime.now(timezone.utc))
-        res = await to_thread.run_sync(lambda: sync.sync_notion(rt.db, rt.notifier, rt.notion, cfg, today,
-                                                                 writeback=writeback))
-        return vars(res)
+        res = await to_thread.run_sync(lambda: sync.sync_notion(lane, today, writeback=writeback))
+        return vars(res)   # the founder lane is deliberately not syncable from here; use /admin/poll
 
     @api.post("/admin/slack/test", dependencies=[Depends(require_admin)])
     async def slack_test() -> dict:
@@ -177,17 +177,31 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
 
     @api.post("/admin/slack/link", dependencies=[Depends(require_admin)])
     async def slack_link() -> dict:
+        """Link Slack accounts in every lane.
+
+        The team lane sweeps the whole workspace. A confidential lane is restricted to its own
+        approver list: its people table feeds both who may act and who receives a digest, so a
+        workspace-wide sweep there would create rows for people who must never see founder work.
+        """
         from core.slack.linking import link_slack_users
         rt = get_runtime()
         if rt.slack is None:
             raise HTTPException(503, "Slack is not configured")
-        return await to_thread.run_sync(link_slack_users, rt.db, rt.slack.client)
+
+        def run() -> dict:
+            out = {}
+            for name, lane in rt.active_lanes().items():
+                out[name] = link_slack_users(lane.db, rt.slack.client,
+                                             only=lane.approvers if lane.confidential else None)
+            return out
+        res = await to_thread.run_sync(run)
+        return {**res.get(TEAM, {}), "lanes": res}   # team counts stay at the top level, as before
 
     @api.post("/admin/poll", dependencies=[Depends(require_admin)])
     async def poll_now() -> dict:
         from core.poll import run_poll
         rt = get_runtime()
-        if rt.notion is None:
+        if not rt.lanes:
             raise HTTPException(503, "Notion is not configured (NOTION_PAT)")
         return await to_thread.run_sync(run_poll, rt, cfg)
 
@@ -199,6 +213,16 @@ def create_app(rt: Runtime | None = None, settings: Settings | None = None, run_
     async def sweep_now() -> dict:
         rt = get_runtime()
         return await to_thread.run_sync(services.sweep, rt.db, rt.notifier, 0)
+
+    @api.post("/admin/digest", dependencies=[Depends(require_admin)])
+    async def digest_now(dry: bool = False) -> dict:
+        """Run the morning digest now. dry=true returns what would be sent, and sends nothing."""
+        rt = get_runtime()
+        hours = WorkingHours.from_settings(cfg)
+        today = hours.local_today(datetime.now(timezone.utc))
+        if dry:
+            return await to_thread.run_sync(services.preview_daily_digest, rt.db, today)
+        return await to_thread.run_sync(services.run_daily_digest, rt.db, rt.notifier, today, hours)
 
     @api.post("/admin/followup-tick", dependencies=[Depends(require_admin)])
     async def tick() -> dict:

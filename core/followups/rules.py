@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from core.graph.engine import Analysis, Risk, TaskGraph
-from core.models import Person, Status
+from core.models import Person, Status, match_person
 
 
 @dataclass(frozen=True)
@@ -111,14 +111,13 @@ def proposal_followups(unconfirmed: list[dict], now: datetime, cfg: FollowUpConf
 def resolve_recipient(role: str, owner: str | None, people: list[Person]) -> str | None:
     """Role -> person name. None means 'post to the team channel'."""
     by_id = {p.id: p for p in people}
-    by_name = {p.name: p for p in people}
     lead = next((p for p in people if p.is_lead), None)
     if role == "owner":
         return owner or (lead.name if lead else None)
     if role == "lead":
         return lead.name if lead else owner
     if role == "backup":
-        o = by_name.get(owner or "")
+        o = match_person(owner, people)   # alias-aware: otherwise an aliased owner skips their backup
         if o and o.backup_id and o.backup_id in by_id:
             return by_id[o.backup_id].name
         return lead.name if lead else owner

@@ -1,0 +1,48 @@
+# Run the Slack clicks the edge doorbell queued.
+#
+# Fired by the Worker via repository_dispatch, debounced there to at most one per ~5 minutes --
+# every run here is a billed Actions minute, so dispatching per click would cost more than hosting
+# would have. The scheduled tick drains too, so a missed dispatch makes clicks late, never lost.
+name: drain
+
+on:
+  repository_dispatch:
+    types: [slack-click]
+  workflow_dispatch:
+
+concurrency:
+  group: ops-brain-drain      # two drains would race for the same rows
+  cancel-in-progress: false
+
+jobs:
+  drain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - run: pip install -e .
+
+      - name: drain
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          NOTION_PAT: ${{ secrets.NOTION_PAT }}
+          SLACK_OAUTH_TOKEN: ${{ secrets.SLACK_OAUTH_TOKEN }}
+          SLACK_ALERTS_CHANNEL: ${{ secrets.SLACK_ALERTS_CHANNEL }}
+          FOUNDER_DATABASE_URL: ${{ secrets.FOUNDER_DATABASE_URL }}
+          FOUNDER_DATABASE_URL_UNPOOLED: ${{ secrets.FOUNDER_DATABASE_URL_UNPOOLED }}
+          NOTION_FOUNDER_PAT: ${{ secrets.NOTION_FOUNDER_PAT }}
+          NOTION_FOUNDER_TASKS_DS: ${{ secrets.NOTION_FOUNDER_TASKS_DS }}
+          NOTION_FOUNDER_PROJECTS_DS: ${{ secrets.NOTION_FOUNDER_PROJECTS_DS }}
+          NOTION_FOUNDER_MEETINGS_DS: ${{ secrets.NOTION_FOUNDER_MEETINGS_DS }}
+          FOUNDER_SLACK_IDS: ${{ secrets.FOUNDER_SLACK_IDS }}
+          RUN_WORKER: "false"
+          RUN_SLACK: "false"
+        run: python scripts/tick.py --drain --verbose

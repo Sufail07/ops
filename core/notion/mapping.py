@@ -17,6 +17,10 @@ T_GOAL, T_DEPENDS, T_ESTIMATE = "Goal", "Depends on", "Estimate (days)"
 T_OWNER_TEXT = "Owner (name)"  # fallback for owners who are not Notion users (or whose Notion user we cannot assign)
 T_OUT_PRIORITY, T_OUT_REASON, T_OUT_RISK, T_OUT_FINISH = "Ops priority", "Rank reason", "Risk", "Projected finish"
 P_TITLE, P_WEIGHT, P_TARGET, P_OUT_HEALTH, P_OUT_REASON = "Name", "Weight", "Target date", "Health", "Health reason"
+# Meeting Notes. M_DATE is load-bearing in a way the others are not: sync.pending_meeting_notes
+# filters on `Date on_or_after`, so a meeting page written without it is invisible to the pipeline
+# for good -- the transcript lands and nothing ever reads it.
+M_TITLE, M_DATE = "Meeting name", "Date"
 
 STATUS_MAP = {"not started": Status.TODO, "in progress": Status.DOING, "blocked": Status.BLOCKED, "done": Status.DONE}
 RISK_LABEL = {Risk.OK: "On track", Risk.AT_RISK: "At risk", Risk.OFF_TRACK: "Off track", Risk.UNKNOWN: "Unknown"}

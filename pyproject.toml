@@ -2,7 +2,41 @@
 name = "ops-brain"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2", "litellm", "pyyaml"]
+# Lower bounds, not pins: these are the versions the suite runs against. Until this list was
+# complete the project could only start from a virtualenv that already happened to have the right
+# packages -- `pip install -e .` on a clean machine produced an app that imported nothing.
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "psycopg[binary,pool]>=3.2",
+    "procrastinate>=3.0",
+    "alembic>=1.13",
+    "slack-sdk>=3.33",
+    "slack-bolt>=1.21",
+    "pydantic>=2",
+    "pydantic-settings>=2.4",
+    "httpx>=0.27",
+    "anyio>=4.4",
+    "litellm>=1.60",
+    "pyyaml>=6",
+    # fastapi's telemetry calls get_logger(name, version, schema_url); opentelemetry-api dropped
+    # those positional arguments after 1.37, which breaks app import at startup rather than at use.
+    "opentelemetry-api>=1.30,<1.38",
+    "opentelemetry-sdk>=1.30,<1.38",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyflakes>=3", "reportlab>=4", "pypdf>=5"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# The repo root holds core/, scripts/, tests/, migrations/, config/ and demo/, so setuptools'
+# flat-layout auto-discovery refuses to guess and the build fails. Only `core` is the package;
+# scripts/ and migrations/ are run by path, not imported.
+[tool.setuptools.packages.find]
+include = ["core*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
