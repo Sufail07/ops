@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated, Any
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# pydantic-settings JSON-decodes anything with a complex type before validation runs, so
+# FOUNDER_SLACK_IDS=U1,U2 is a parse error and FOUNDER_SLACK_IDS= is a *crash* rather than an
+# empty list. The second one is the trap: GitHub Actions substitutes an unset secret as an empty
+# string, so merely naming a secret the repository does not have takes the whole process down
+# with "error parsing value for field". NoDecode hands us the raw string to split ourselves.
+CsvStr = Annotated[tuple[str, ...], NoDecode]
+CsvInt = Annotated[tuple[int, ...], NoDecode]
 
 
 class Settings(BaseSettings):
@@ -36,7 +47,7 @@ class Settings(BaseSettings):
     notion_founder_meetings_ds: str | None = None
     # Slack user ids, comma-separated in the environment. These people -- and nobody else, lead or
     # not -- approve founder proposals and act on founder tasks.
-    founder_slack_ids: tuple[str, ...] = ()
+    founder_slack_ids: CsvStr = ()
     slack_oauth_token: str | None = None
     slack_app_token: str | None = None
     slack_alerts_channel: str | None = None
@@ -74,11 +85,11 @@ class Settings(BaseSettings):
     soniox_callback_secret: str | None = None   # shared secret Soniox echoes back on its webhook
     # Mixed Gujarati/Hindi/English is the normal case here, so hint all three rather than letting
     # detection settle on one and mangle the switches.
-    meeting_language_hints: tuple[str, ...] = ("en", "hi", "gu")
+    meeting_language_hints: CsvStr = ("en", "hi", "gu")
     # Which Slack channels accept a dropped recording, and into which lane. Same structural rule as
     # the invited address: the channel decides, never the content. Unlisted channels are ignored.
-    meeting_upload_channels: tuple[str, ...] = ()
-    founder_meeting_upload_channels: tuple[str, ...] = ()
+    meeting_upload_channels: CsvStr = ()
+    founder_meeting_upload_channels: CsvStr = ()
 
     playbook_api_token: str | None = None
     # Playbook's routes are org-scoped (/v1/{org}/assets), and a "space" is a board id. Both board
@@ -95,8 +106,27 @@ class Settings(BaseSettings):
     # Default working hours (Hub/PRD assumption): Mon-Sat 09:30-18:30 IST
     work_start: str = "09:30"
     work_end: str = "18:30"
-    work_days: tuple[int, ...] = (0, 1, 2, 3, 4, 5)  # Monday=0 ... Saturday=5
+    work_days: CsvInt = (0, 1, 2, 3, 4, 5)  # Monday=0 ... Saturday=5
 
+
+    @field_validator("founder_slack_ids", "meeting_language_hints", "meeting_upload_channels",
+                     "founder_meeting_upload_channels", "work_days", mode="before")
+    @classmethod
+    def _csv(cls, v: Any) -> Any:
+        """Accept "a,b", a JSON array, or an empty string meaning none at all.
+
+        An empty value has to mean "unset", not "invalid". A scheduled run that names a secret
+        nobody has set would otherwise die at import with a parse error, which reads as a code
+        fault and is nothing of the kind.
+        """
+        if not isinstance(v, str):
+            return v
+        v = v.strip()
+        if not v:
+            return ()
+        if v[0] in "[(":                       # a JSON array, the format pydantic used to demand
+            return tuple(json.loads(v))
+        return tuple(part.strip() for part in v.split(",") if part.strip())
 
     @property
     def direct_url(self) -> str:
