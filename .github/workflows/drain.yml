@@ -34,6 +34,11 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
           NOTION_PAT: ${{ secrets.NOTION_PAT }}
+          # Without these three, core/settings.py falls back to hardcoded ids from an older
+          # workspace. That fails as a 404 rather than loudly, so they are not optional.
+          NOTION_TASKS_DS: ${{ secrets.NOTION_TASKS_DS }}
+          NOTION_PROJECTS_DS: ${{ secrets.NOTION_PROJECTS_DS }}
+          NOTION_MEETINGS_DS: ${{ secrets.NOTION_MEETINGS_DS }}
           SLACK_OAUTH_TOKEN: ${{ secrets.SLACK_OAUTH_TOKEN }}
           SLACK_ALERTS_CHANNEL: ${{ secrets.SLACK_ALERTS_CHANNEL }}
           FOUNDER_DATABASE_URL: ${{ secrets.FOUNDER_DATABASE_URL }}
