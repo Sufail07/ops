@@ -83,9 +83,10 @@ def _notes_pending(rt, hours: WorkingHours, now: datetime) -> list[dict]:
 def _notes_save(rt, hours: WorkingHours, now: datetime, path: str, *, send_card: bool = True) -> dict:
     """Store extractions the agent produced, after the same validation the gateway path uses.
 
-    The file is `[{"lane": ..., "meeting_id": ..., "tasks": [...]}, ...]`. Only the ids and the
-    tasks come from the agent; goals, people and the meeting date are re-read here, so a stale or
-    invented meeting_id simply finds no note and is reported rather than acted on.
+    The file is `[{"lane": ..., "meeting_id": ..., "summary": ..., "decisions": [...],
+    "tasks": [...]}, ...]`. Only the ids, the prose and the tasks come from the agent; goals,
+    people and the meeting date are re-read here, so a stale or invented meeting_id simply finds
+    no note and is reported rather than acted on.
 
     Each note is saved independently: a malformed one does not discard the ones that parsed. The
     exit code is non-zero if anything failed, and record_extraction's marker makes a retry of the
@@ -116,7 +117,9 @@ def _notes_save(rt, hours: WorkingHours, now: datetime, path: str, *, send_card:
             errors[str(key)] = "no pending note with that lane and meeting_id (already extracted?)"
             continue
         try:
-            raw = RawExtraction.model_validate({"tasks": e.get("tasks", [])})
+            raw = RawExtraction.model_validate({"tasks": e.get("tasks", []),
+                                                "summary": e.get("summary") or "",
+                                                "decisions": e.get("decisions") or []})
         except Exception as ex:  # noqa: BLE001  the agent reads this and corrects itself
             errors[str(key)] = f"invalid extraction at entry {i}: {ex}"
             continue

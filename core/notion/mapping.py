@@ -29,7 +29,19 @@ DEFAULT_PROPERTIES: dict[str, Any] = {
     "tasks": {
         "title": "Task name", "status": "Status", "status_todo": "Not started", "status_done": "Done",
         "status_map": {"Not started": "todo", "In progress": "doing", "Blocked": "blocked", "Done": "done"},
+        # Statuses that mean "this is not part of the plan". A task in one of these is skipped
+        # entirely rather than mapped: it never becomes a Task, so it is never ranked, chased,
+        # alerted on, counted toward a goal, or written back to.
+        #
+        # Deliberately NOT entries in status_map. That maps onto the four-value Status enum, which
+        # core/graph/engine.py and core/priority/engine.py branch on throughout; a fifth state
+        # would touch every one of them. Skipping at read time touches map_task alone.
+        "ignored_statuses": [],
         "due": "Due date", "assignee": "Assignee", "owner_text": "Owner (name)",
+        # A task is created in status_draft and waits there for a person. Leaving it approves it;
+        # moving it to status_rejected discards it. Both are listed in ignored_statuses.
+        "status_draft": None, "status_rejected": None,
+        "meeting": None,            # relation back to the meeting a task came out of
         "goal": "Goal", "depends_on": "Depends on", "estimate_days": "Estimate (days)",
         "description": "Description",
         # The frozen agreed plan. None by default: a workspace without it simply has no baseline,
@@ -43,7 +55,10 @@ DEFAULT_PROPERTIES: dict[str, Any] = {
         "title": "Name", "weight": "Weight", "target_date": "Target date",
         "out_health": "Health", "out_reason": "Health reason",
     },
-    "meetings": {"title": "Meeting name", "date": "Date"},
+    "meetings": {"title": "Meeting name", "date": "Date",
+                 # Optional context on the meeting row. All None by default: a workspace without
+                 # them loses that one field and nothing else.
+                 "type": None, "owner": None, "attendees": None},
 }
 
 
@@ -67,7 +82,9 @@ def load_properties(props: dict[str, Any] | None = None) -> None:
     global T_TITLE, T_DUE, T_STATUS, T_ASSIGNEE, T_GOAL, T_DEPENDS, T_ESTIMATE  # noqa: PLW0603
     global T_OWNER_TEXT, T_DESCRIPTION, T_BASELINE, T_OUT_PRIORITY, T_OUT_REASON  # noqa: PLW0603
     global T_OUT_RISK, T_OUT_FINISH, STATUS_TODO, STATUS_DONE, STATUS_MAP  # noqa: PLW0603
+    global T_MEETING, STATUS_DRAFT, STATUS_REJECTED, IGNORED_STATUSES  # noqa: PLW0603
     global P_TITLE, P_WEIGHT, P_TARGET, P_OUT_HEALTH, P_OUT_REASON, M_TITLE, M_DATE  # noqa: PLW0603
+    global M_TYPE, M_OWNER, M_ATTENDEES  # noqa: PLW0603
 
     merged = {k: {**v, **((props or {}).get(k) or {})} for k, v in DEFAULT_PROPERTIES.items()}
     t, pr, mt = merged["tasks"], merged["projects"], merged["meetings"]
@@ -81,12 +98,16 @@ def load_properties(props: dict[str, Any] | None = None) -> None:
     STATUS_TODO, STATUS_DONE = t["status_todo"], t["status_done"]
     # Keys lowercased so the lookup survives capitalisation drift in the Notion UI.
     STATUS_MAP = {k.strip().lower(): Status(v) for k, v in (t.get("status_map") or {}).items()}
+    T_MEETING = t.get("meeting")
+    STATUS_DRAFT, STATUS_REJECTED = t.get("status_draft"), t.get("status_rejected")
+    IGNORED_STATUSES = {str(x).strip().lower() for x in (t.get("ignored_statuses") or [])}
     P_TITLE, P_WEIGHT, P_TARGET = pr["title"], pr["weight"], pr["target_date"]
     P_OUT_HEALTH, P_OUT_REASON = pr["out_health"], pr["out_reason"]
     # M_DATE is load-bearing in a way the others are not: sync.pending_meeting_notes filters on
     # `Date on_or_after`, so a meeting page written without it is invisible to the pipeline for
     # good -- the transcript lands and nothing ever reads it.
     M_TITLE, M_DATE = mt["title"], mt["date"]
+    M_TYPE, M_OWNER, M_ATTENDEES = mt.get("type"), mt.get("owner"), mt.get("attendees")
 
 
 def _configured() -> dict[str, Any]:
@@ -137,12 +158,28 @@ def map_goal(page: dict, warnings: list[str]) -> Goal | None:
     return Goal(page["id"], name, weight, _date(page, P_TARGET))
 
 
+def is_ignored(page: dict) -> bool:
+    """Is this task page in a status that means 'not part of the plan'? (draft, rejected)
+
+    Shared with sync_notion, which needs the same answer when deciding which ids a dependency may
+    point at -- if the two disagreed, an approved task could keep an edge to a draft.
+    """
+    name = ((_prop(page, T_STATUS).get("status") or {}).get("name") or "").strip().lower()
+    return name in IGNORED_STATUSES
+
+
 def map_task(page: dict, goal_ids: set[str], task_ids: set[str], warnings: list[str], *,
              prev_last_update: date | None = None, our_write_at: datetime | None = None) -> Task | None:
     if page.get("in_trash") or page.get("archived"):
         return None
     title = _plain(_prop(page, T_TITLE).get("title")) or "(untitled task)"
     status_name = ((_prop(page, T_STATUS).get("status") or {}).get("name") or "").strip()
+    # A draft or a rejected task is not part of the plan. Dropping it here, beside in_trash and
+    # archived, is what keeps it out of the graph, the ranking, the digest and the write-back --
+    # one skip instead of a special case in each of them. Silent on purpose: a board full of
+    # drafts is the normal state, not a data problem worth warning about every poll.
+    if status_name.lower() in IGNORED_STATUSES:
+        return None            # see is_ignored(); sync_notion applies the same test to live ids
     status = STATUS_MAP.get(status_name.lower())
     if status is None:
         warnings.append(f"Task '{title}': unknown status '{status_name}'; treated as Not started")

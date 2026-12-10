@@ -17,6 +17,8 @@ from core.graph.engine import CycleError, TaskGraph
 from core.lane import Lane
 from core.models import Goal, Task
 from core.notion import mapping as m
+from core.notion import tasks as T
+from core.meetings import ingest
 from core.notion.client import NotionClient
 from core.priority.engine import prioritise
 
@@ -30,6 +32,7 @@ class SyncResult:
     baseline: bool = False
     alerts: int = 0
     writebacks: int = 0
+    decided_in_notion: int = 0    # proposals a person approved or rejected on the board
     warnings: list[str] = field(default_factory=list)
 
 
@@ -46,7 +49,11 @@ def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResul
 
     goals = [g for p in goal_pages if (g := m.map_goal(p, res.warnings))]
     goal_ids = {g.id for g in goals}
-    live_task_ids = {p["id"] for p in task_pages if not (p.get("in_trash") or p.get("archived"))}
+    # The set map_task checks dependencies against. Drafts and rejected tasks are excluded for the
+    # same reason trashed ones are: they are not in the plan. Approve a task whose blocker is still
+    # a draft and, without this, the graph gets an edge to a node that was never built.
+    live_task_ids = {p["id"] for p in task_pages
+                     if not (p.get("in_trash") or p.get("archived")) and not m.is_ignored(p)}
 
     # One round trip for everything we need to know about the cache.
     cached_tasks, cached_goals, writes, previous, people, recent = db.load_sync_state(today)
@@ -79,6 +86,7 @@ def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResul
         keep_g = [g for g in cached_goals if g.id in goal_ids]
         res.alerts = len(services.apply_snapshot(db, notifier, changed_tasks, changed_goals, today,
                                                  quiet=res.baseline, state=(keep_t, keep_g, recent)))
+    _reconcile_proposals(db, task_pages, res)
     _sync_people(db, notion, tasks, people, res)
     for w_ in res.warnings:
         log.warning(w_)  # warnings describe Notion data to fix; logged, not stored as events (they repeat every poll)
@@ -86,6 +94,36 @@ def sync_notion(lane: Lane, today: date, *, writeback: bool = True) -> SyncResul
     if writeback:
         res.writebacks = _write_back(db, notion, tasks, goals, writes, previous, today, res, task_pages)
     return res
+
+
+def _reconcile_proposals(db: Database, task_pages: list[dict], res: SyncResult) -> None:
+    """Record decisions a person made in Notion rather than in Slack.
+
+    The Notion page is the truth: somebody moved a task out of Draft, and that IS the approval.
+    This only writes it down, so the proposal row stops saying Proposed and the audit trail
+    matches what happened. Nothing here changes a task.
+
+    `decided_by` is the honest limit of the new flow. A Slack click identified who pressed it; a
+    status change is just an edit, and Notion does not tell us whose it was without another call
+    per page. Recording "notion" is truthful about what we know.
+    """
+    if not m.STATUS_DRAFT:
+        return
+    ids = [p["id"] for p in task_pages if not m.is_ignored(p)]
+    rejected_ids = [p["id"] for p in task_pages
+                    if m.STATUS_REJECTED
+                    and ((m._prop(p, m.T_STATUS).get("status") or {}).get("name") or "").strip().lower()
+                    == m.STATUS_REJECTED.strip().lower()]
+    waiting = db.proposals_by_page(ids + rejected_ids)
+    if not waiting:
+        return
+    rejected = set(rejected_ids)
+    done = 0
+    for page_id, row in waiting.items():
+        status = "Rejected" if page_id in rejected else "Approved"
+        if db.decide_proposal(row["meeting_id"], row["local_id"], status, "notion"):
+            done += 1
+    res.decided_in_notion = done     # not a warning: this is the flow working, not a data problem
 
 
 def _sync_people(db: Database, notion: NotionClient, tasks: list[Task], known: list, res: SyncResult) -> None:
@@ -200,7 +238,40 @@ def save_extraction(lane: Lane, note: dict[str, Any], raw: RawExtraction, *, sen
     pid, title = note["meeting_id"], note["title"]
     db.record_extraction(pid, [{**asdict(p), "due": str(p.due) if p.due else None, "meeting_title": title}
                                for p in props])
-    if send_card and props:  # ask a person to approve; nothing is created until they do
+
+    # Two shapes, chosen by whether this workspace has a Draft status.
+    #
+    #   With one: the tasks are written to Notion now, as drafts related back to the meeting, so
+    #   they appear under its Action items tab and a person approves by moving the status there.
+    #   Slack gets a notification, not a decision.
+    #
+    #   Without one: the old behaviour, where nothing reaches Notion until somebody presses a
+    #   button. Kept because it is the stronger guarantee, and a workspace that has not added the
+    #   status should not silently get the weaker one.
+    # The summary belongs on the meeting page, not only in Slack: that page is where people look.
+    # It can only be written now, because it did not exist when the page was created from the
+    # transcript -- the extractor is what produces it.
+    if getattr(raw, "summary", "") or getattr(raw, "decisions", None):
+        try:
+            ingest.add_summary(lane, pid, raw.summary, list(raw.decisions))
+        except Exception as e:  # noqa: BLE001  a page without a summary is lesser, not broken
+            log.warning("could not add the summary to %s (%s)", pid, e)
+
+    if props and m.STATUS_DRAFT:
+        try:
+            pages = T.create_tasks(lane, lane.tasks_ds, db.get_proposals(pid),
+                                   db.load_people(), status=m.STATUS_DRAFT,
+                                   by="awaiting review", meeting_page_id=pid)
+            db.set_proposal_pages(pid, pages)
+        except Exception as e:  # noqa: BLE001  the proposals are saved; a person can still decide them
+            log.exception("could not create draft tasks for %s (%s); proposals kept", pid, e)
+        if send_card:
+            try:
+                lane.notifier.send_meeting_ready(pid, title, len(props))
+                db.mark_card_sent(pid)
+            except Exception as e:  # noqa: BLE001  the sweeper retries
+                log.warning("meeting notice for %s not posted yet (%s)", pid, e)
+    elif send_card and props:  # ask a person to approve; nothing is created until they do
         try:
             lane.notifier.send_proposals(pid, title, db.get_proposals(pid), {g["id"]: g["name"] for g in note["goals"]})
             db.mark_card_sent(pid)

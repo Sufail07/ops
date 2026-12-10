@@ -48,6 +48,28 @@ def _respond(click: dict[str, Any], text: str, blocks: list[dict] | None, bot_to
                                            text=text, blocks=blocks or [B.section(text)])
 
 
+PROPOSAL_VERBS = ("prop_approve", "prop_reject", "prop_all_approve", "prop_all_reject")
+
+
+def _card_after(lane, meeting_id: str) -> list[dict] | None:
+    """The approval card rebuilt around what is still undecided, or None if nothing is left.
+
+    Every reply replaces the original message. Without this, deciding ONE proposal replaced the
+    whole card with a single line of text and took every other proposal in that meeting off the
+    screen with it. They stayed Proposed in the database, and because the card was already marked
+    sent, no sweep would ever post them again -- so the only way to reach them was SQL.
+
+    proposals_card already renders a decided row as its result instead of buttons, so handing it
+    every row shows what just happened and leaves the rest actionable.
+    """
+    rows = lane.db.get_proposals(meeting_id)
+    if not rows or not any(r["status"] == "Proposed" for r in rows):
+        return None                      # all decided: the one-line result is the whole story
+    goals = {g.id: g.name for g in lane.db.load_graph_inputs()[1]}
+    title = rows[0]["payload"].get("meeting_title") or "meeting"
+    return B.proposals_card(meeting_id, title, rows, goals, lane.name)
+
+
 def run_click(rt: Runtime, cfg: Settings, click: dict[str, Any], today: date) -> A.ActionResult:
     """One queued interaction -> one ActionResult. No Slack calls here: pure dispatch, so the
     routing is testable without a workspace."""
@@ -99,8 +121,16 @@ def drain(rt: Runtime, cfg: Settings, today: date, limit: int = 100) -> dict[str
                 log.exception("click %s failed", click["id"])
                 res, err = A.ActionResult(False, "Something went wrong on my side. Nothing was changed."), \
                     f"{type(e).__name__}: {e}"
+            blocks = None
             try:
-                _respond(click, res.text, None, cfg.slack_oauth_token)
+                verb, _lane, tgt = B.parse_action_id(click["action_id"] or "")
+                if verb in PROPOSAL_VERBS:
+                    card = _card_after(lane, tgt.partition("|")[0])
+                    blocks = [B.section(res.text), *card] if card else None
+            except Exception:  # noqa: BLE001  the decision stands; a card we cannot redraw is cosmetic
+                log.exception("could not rebuild the card for click %s", click["id"])
+            try:
+                _respond(click, res.text, blocks, cfg.slack_oauth_token)
             except Exception:  # noqa: BLE001  the action already happened; losing the echo is not a failure
                 log.exception("could not report the result of click %s", click["id"])
             lane.db.mark_click_processed(click["id"], err)

@@ -104,6 +104,33 @@ def _paragraph(text: str) -> dict[str, Any]:
             "paragraph": {"rich_text": [{"type": "text", "text": {"content": text}}]}}
 
 
+def _heading(text: str) -> dict[str, Any]:
+    return {"object": "block", "type": "heading_2",
+            "heading_2": {"rich_text": [{"type": "text", "text": {"content": text}}]}}
+
+
+def _bullet(text: str) -> dict[str, Any]:
+    return {"object": "block", "type": "bulleted_list_item",
+            "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": text[:1900]}}]}}
+
+
+def _toggle(text: str) -> dict[str, Any]:
+    """A collapsed container. The transcript lives inside one so the page opens on the summary
+    rather than on forty minutes of speech -- page_text still recurses into it, so the extractor
+    reads the whole thing regardless of what a person sees."""
+    return {"object": "block", "type": "toggle",
+            "toggle": {"rich_text": [{"type": "text", "text": {"content": text}}]}}
+
+
+def prose_blocks(text: str) -> list[dict[str, Any]]:
+    """Free text -> paragraph blocks, respecting the 2000-character limit."""
+    out: list[dict[str, Any]] = []
+    for para in (p.strip() for p in (text or "").split("\n\n")):
+        if para:
+            out += [_paragraph(c) for c in _chunk(para)]
+    return out
+
+
 def to_blocks(utterances: list[Utterance]) -> list[dict[str, Any]]:
     """Utterances -> Notion paragraph blocks, none over the 2000-character limit.
 

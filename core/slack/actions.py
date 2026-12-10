@@ -11,6 +11,7 @@ Rules (the "AI proposes, a person confirms" principle, enforced in code):
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -21,8 +22,11 @@ from core import services
 from core.lane import TEAM, Lane
 from core.models import Person, Task
 from core.notion import mapping as m
+from core.notion import tasks as T
 from core.runtime import Runtime
 from core.settings import Settings
+
+log = logging.getLogger("ops.slack.actions")
 
 UUID = re.compile(r"^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", re.I)
 
@@ -240,45 +244,45 @@ def decide_meeting_proposals(rt: Runtime, cfg: Settings, slack_uid: str, meeting
     if not rows:
         return ActionResult(False, "Nothing left to decide there.")
     if not approve:
-        n = sum(lane.db.decide_proposal(meeting_id, r["local_id"], "Rejected", person.name) for r in rows)
+        n = 0
+        for r in rows:
+            if not lane.db.decide_proposal(meeting_id, r["local_id"], "Rejected", person.name):
+                continue
+            n += 1
+            # A proposal extracted under the Notion flow already has a page sitting in Draft.
+            # Rejecting has to move that page too, or the board keeps offering it forever.
+            if r.get("notion_page_id") and m.STATUS_REJECTED:
+                try:
+                    lane.notion.update_page(r["notion_page_id"],
+                                            {m.T_STATUS: {"status": {"name": m.STATUS_REJECTED}}})
+                except Exception:  # noqa: BLE001  the decision stands; the page is cosmetic here
+                    log.exception("could not mark page %s rejected", r["notion_page_id"])
         return ActionResult(True, f"✖ Rejected {n} proposal(s).", {"decided": n, "lane": lane.name})
 
     claimed = [r for r in rows if lane.db.decide_proposal(meeting_id, r["local_id"], "Approved", person.name)]
+    # A proposal may already have a page: extraction now creates one in Draft and a person
+    # approves by moving it. Promoting that page is the whole job -- creating another would put
+    # the same task on the board twice, and the second copy would have no history.
+    existing = [r for r in claimed if r.get("notion_page_id")]
+    fresh = [r for r in claimed if not r.get("notion_page_id")]
     created: dict[str, str] = {}
     try:
-        for r in claimed:
-            p = r["payload"]
-            props: dict[str, Any] = {
-                m.T_TITLE: {"title": [{"text": {"content": p["title"][:200]}}]},
-                m.T_STATUS: {"status": {"name": m.STATUS_TODO}},
-                m.T_DESCRIPTION: {"rich_text": [{"text": {"content": (
-                    f"Proposed by Ops Brain from a meeting, approved by {person.name}.\n"
-                    f"Owner discussed: {p.get('owner') or p.get('owner_spoken') or 'unassigned'}\n"
-                    f"Evidence: “{p.get('evidence_quote', '')}”")[:1900]}}]},
-            }
-            if p.get("due"):
-                props[m.T_DUE] = {"date": {"start": p["due"]}}
-            if p.get("goal_id"):
-                props[m.T_GOAL] = {"relation": [{"id": p["goal_id"]}]}
-            owner_person = next((x for x in people if x.name == p.get("owner")), None)
-            if owner_person and UUID.match(owner_person.id):  # only real Notion user ids can be assigned
-                props[m.T_ASSIGNEE] = {"people": [{"id": owner_person.id}]}
-            elif p.get("owner") or p.get("owner_spoken"):      # otherwise keep the name, so the task still has an owner
-                props[m.T_OWNER_TEXT] = {"rich_text": [{"text": {"content": (p.get("owner") or p["owner_spoken"])[:200]}}]}
-            created[p["local_id"]] = cfg_create(lane, cfg, m.writable(props))["id"]
-        for r in claimed:  # dependencies need the new page ids, so they are linked in a second pass
-            deps = [created[d] for d in r["payload"].get("depends_on", []) if d in created]
-            if deps and m.T_DEPENDS:
-                lane.notion.update_page(created[r["local_id"]], {m.T_DEPENDS: {"relation": [{"id": d} for d in deps]}})
+        for r in existing:
+            lane.notion.update_page(r["notion_page_id"], {m.T_STATUS: {"status": {"name": m.STATUS_TODO}}})
+            created[r["payload"]["local_id"]] = r["notion_page_id"]
+        if fresh:
+            created |= T.create_tasks(lane, lane.tasks_ds or cfg.notion_tasks_ds, fresh, people,
+                                      status=m.STATUS_TODO, by=f"approved by {person.name}")
     except Exception:
-        for r in claimed:  # nothing is half-approved: reopen the ones we did not manage to create
-            if r["local_id"] not in created:
+        for r in claimed:  # nothing is half-approved: reopen the ones we did not manage
+            if r["payload"]["local_id"] not in created:
                 lane.db._exec("UPDATE proposals SET status='Proposed', decided_at=NULL, decided_by=NULL "
                               "WHERE meeting_id=%s AND local_id=%s", (meeting_id, r["local_id"]))
         raise
     lane.db.append_events([("task.created_from_proposal", pid, {"meeting": meeting_id}, person.name)
                            for pid in created.values()])
-    return ActionResult(True, f"✅ Created {len(created)} task(s) in Notion.",
+    verb = "Approved" if existing and not fresh else "Created"
+    return ActionResult(True, f"✅ {verb} {len(created)} task(s) in Notion.",
                         {"created": created, "lane": lane.name})
 
 

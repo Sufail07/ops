@@ -33,6 +33,7 @@ def poll_lane(lane: Lane, gateway, hours: WorkingHours, now: datetime) -> dict:
     swept = services.sweep(lane.db, lane.notifier)
     return {"resent": swept["sent"] + swept["cards"], "tasks": res.tasks_seen, "changed": res.tasks_changed,
             "alerts": res.alerts, "writebacks": res.writebacks, "warnings": len(res.warnings),
+            "decided_in_notion": res.decided_in_notion,
             "proposals": extracted, "followups_sent": tick["sent"]}
 
 

@@ -631,6 +631,27 @@ class Database:
         rows = self._exec("SELECT * FROM proposals WHERE meeting_id=%s AND local_id=%s", (meeting_id, local_id))
         return rows[0] if rows else None
 
+    def set_proposal_pages(self, meeting_id: str, pages: dict[str, str]) -> None:
+        """Record which Notion page each proposal created, so there is a way back to it.
+
+        Without this a proposal cannot be promoted -- the approval path would create a second
+        page rather than moving the one already on the board.
+        """
+        if pages:
+            self._write_batch([("UPDATE proposals SET notion_page_id=%s WHERE meeting_id=%s AND local_id=%s",
+                                [(pid, meeting_id, lid) for lid, pid in pages.items()])])
+
+    def proposals_by_page(self, page_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """page_id -> proposal row, for the ones still awaiting a decision.
+
+        Used by reconciliation to notice that somebody moved a task out of Draft in Notion.
+        """
+        if not page_ids:
+            return {}
+        rows = self._exec("""SELECT * FROM proposals
+                             WHERE status='Proposed' AND notion_page_id = ANY(%s)""", (list(page_ids),))
+        return {r["notion_page_id"]: r for r in rows}
+
     def decide_proposal(self, meeting_id: str, local_id: str, status: str, by: str | None,
                         payload: dict[str, Any] | None = None) -> bool:
         """Move a Proposed row to a decision exactly once (False if it was already decided)."""

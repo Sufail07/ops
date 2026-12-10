@@ -33,6 +33,10 @@ class RawTask(BaseModel):
 
 class RawExtraction(BaseModel):
     tasks: list[RawTask] = Field(default_factory=list)
+    # Both default to empty so every existing caller, test and stored extraction stays valid --
+    # a reader that produces only tasks is still a correct reader.
+    summary: str = ""                                   # a few sentences a person reads first
+    decisions: list[str] = Field(default_factory=list)  # what was settled, as opposed to assigned
 
 
 @dataclass

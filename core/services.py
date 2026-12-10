@@ -8,6 +8,7 @@ from typing import Collection, Iterable
 
 from core.alerts.format import Alert, AlertItem, alert_from_row, build_slip_alerts
 from core.db import Database
+from core.notion import mapping as m
 from core.digest import build_digests
 from core.followups.hours import WorkingHours
 from core.followups.rules import FollowUpConfig, actions_for, due_followups, proposal_followups, resolve_recipient
@@ -109,10 +110,17 @@ def sweep(db: Database, notifier: Notifier, grace_seconds: float = 60) -> dict[s
         for r in pending:
             by_meeting.setdefault(r["meeting_id"], []).append(r)
         for mid, rows in by_meeting.items():
+            title = rows[0]["payload"].get("meeting_title") or "meeting"
             try:
-                notifier.send_proposals(mid, rows[0]["payload"].get("meeting_title") or "meeting", rows, goals)
+                # Send whatever this workspace's flow actually uses. Where tasks are created as
+                # drafts the decision already lives in Notion, and a retry that posted a card full
+                # of Approve buttons would be offering a choice that has moved somewhere else.
+                if m.STATUS_DRAFT:
+                    notifier.send_meeting_ready(mid, title, len(rows))
+                else:
+                    notifier.send_proposals(mid, title, rows, goals)
             except Exception as e:  # noqa: BLE001
-                log.warning("approval card for %s not posted: %s", mid, e)
+                log.warning("meeting notice for %s not posted: %s", mid, e)
                 continue
             db.mark_card_sent(mid)
             cards += 1
