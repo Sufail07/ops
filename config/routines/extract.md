@@ -100,9 +100,15 @@ Write a file extraction.json in the repository directory:
     "decisions": ["<one line each>"],
     "tasks": [ ... ]}]
 one entry per note. Then:
-  python scripts/tick.py --notes-save extraction.json --no-card -v
+  python scripts/tick.py --notes-save extraction.json -v
 
-(--no-card is correct while Slack is unconfigured: with no token the notifier prints instead of posting, which would mark the approval card sent and strand the proposals where nothing can find them. The next run's sweep posts them.)
+This also posts the Slack notification saying the meeting is ready to review, as soon as the
+tasks exist -- which is the point of doing it here rather than waiting for the next poll.
+
+ADD --no-card IF, AND ONLY IF, THIS ROUTINE HAS NO SLACK_OAUTH_TOKEN. Without a token the
+notifier prints instead of posting. Printing "succeeds", so the notice would be marked sent and
+then be invisible to the sweep that exists to retry it -- nobody is told, and nothing can find it
+again. With a token, --no-card just suppresses a notification somebody is waiting for.
 
 If it reports errors, the output names which entry and why - fix and retry once. Do not edit any file in core/ or scripts/ to make it pass.
 

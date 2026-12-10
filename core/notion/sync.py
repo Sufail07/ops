@@ -268,7 +268,8 @@ def save_extraction(lane: Lane, note: dict[str, Any], raw: RawExtraction, *, sen
         if send_card:
             try:
                 lane.notifier.send_meeting_ready(pid, title, len(props))
-                db.mark_card_sent(pid)
+                if getattr(lane.notifier, "delivers", True):
+                    db.mark_card_sent(pid)      # else leave it for a run that can actually post
             except Exception as e:  # noqa: BLE001  the sweeper retries
                 log.warning("meeting notice for %s not posted yet (%s)", pid, e)
     elif send_card and props:  # ask a person to approve; nothing is created until they do
