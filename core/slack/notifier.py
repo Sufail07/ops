@@ -77,6 +77,28 @@ class SlackNotifier:
         prefix = f"*For {B.esc(alert.owner)}* (no Slack account linked)\n" if alert.owner else ""
         self.post(self.channel, text, ([B.section(prefix)] if prefix else []) + blocks)
 
+    def send_meeting_ready(self, meeting_id: str, title: str, n: int) -> None:
+        """One line saying a meeting is ready to review, with a link to it.
+
+        The decision itself has moved to Notion: the tasks are already on the board as drafts,
+        related to this meeting, and a person approves by changing a status there. So Slack's job
+        here is to tell people the page exists -- not to carry the decision.
+        """
+        url = f"https://www.notion.so/{meeting_id.replace('-', '')}"
+        text = f"“{title}” — summary ready to review ({n} draft task(s))"
+        card = [B.section(f"📝 *<{url}|{B.esc(title)}>* — summary ready to review\n"
+                          f"_{n} draft task(s) are on the meeting page. Approve by moving a task "
+                          f"out of *Draft*._")]
+        if self.never_broadcast:
+            if not self.approver_dms:
+                raise RuntimeError("confidential lane has no approvers to notify about a meeting")
+            for uid in self.approver_dms:
+                self.post(uid, text, card)
+            return
+        if not self.channel:
+            raise RuntimeError("Slack alerts channel not configured (SLACK_ALERTS_CHANNEL)")
+        self.post(self.channel, text, card)
+
     def send_proposals(self, meeting_id: str, title: str, rows: list[dict], goal_names: dict[str, str]) -> None:
         """Approval card for tasks extracted from a meeting.
 

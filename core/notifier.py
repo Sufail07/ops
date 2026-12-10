@@ -10,6 +10,8 @@ class Notifier(Protocol):
 
     def send_proposals(self, meeting_id: str, title: str, rows: list, goal_names: dict[str, str]) -> None: ...
 
+    def send_meeting_ready(self, meeting_id: str, title: str, n: int) -> None: ...
+
 
 class ConsoleNotifier:
     def send(self, alert: Alert) -> None:
@@ -24,9 +26,13 @@ class MemoryNotifier:
     def __init__(self) -> None:
         self.sent: list[Alert] = []
         self.proposal_cards: list[tuple[str, str, list]] = []
+        self.meeting_notices: list[tuple[str, str, int]] = []
 
     def send(self, alert: Alert) -> None:
         self.sent.append(alert)
 
     def send_proposals(self, meeting_id: str, title: str, rows: list, goal_names: dict[str, str]) -> None:
         self.proposal_cards.append((meeting_id, title, rows))
+
+    def send_meeting_ready(self, meeting_id: str, title: str, n: int) -> None:
+        self.meeting_notices.append((meeting_id, title, n))

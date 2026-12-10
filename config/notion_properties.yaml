@@ -28,7 +28,21 @@ tasks:
     Archived: done
   due: Due
   assignee: assignee          # a Notion `people` column; only real Notion user ids can go in it
-  owner_text: null            # where a spoken name goes when it is not a Notion user
+  # Where a spoken name goes when the owner is not a Notion user. Most of this team is not: only
+  # four of ten people have a Notion account, so without this column their tasks would arrive with
+  # no assignee AND no record of who was meant to do them.
+  owner_text: Owner (text)
+  meeting: Meeting            # relation back to the meeting a task came out of; this is what
+                              # makes a task appear in that meeting page's Action items tab
+  # A task is born here and waits for a person. Moving it out of Draft approves it; moving it to
+  # Rejected discards it. Both are ignored by the engine entirely -- see ignored_statuses.
+  #
+  # Rejected is its own option rather than reusing Archived on purpose: status_map sends Archived
+  # to `done`, so rejecting by archiving would report the work as finished and count it toward
+  # goal health as a success.
+  status_draft: Draft
+  status_rejected: Rejected
+  ignored_statuses: [Draft, Rejected]
   goal: Project               # relation to the Projects database
   depends_on: Blocked by      # relation to other tasks that must finish first
   estimate_days: null
@@ -52,5 +66,8 @@ projects:
 
 meetings:
   title: Meeting
+  type: Type                  # select: Team / Agency / Vendor / Partner / 1:1
+  owner: Owner                # a Notion `people` column
+  attendees: Attendees        # ditto; filled from the speakers the transcript actually named
   date: Date                  # load-bearing: sync.pending_meeting_notes filters on it, so a page
                               # written without this one is invisible to the pipeline for good
