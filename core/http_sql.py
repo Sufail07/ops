@@ -31,27 +31,55 @@ from urllib.parse import urlparse
 
 import httpx
 
-# psycopg writes %s; the HTTP endpoint takes Postgres' own $1, $2. A literal %% is an escaped
-# percent in psycopg and must survive as one.
-_PLACEHOLDER = re.compile(r"%%|%s")
+# psycopg writes %s, or %(name)s when the parameters are a dict; the HTTP endpoint takes
+# Postgres' own $1, $2. A literal %% is an escaped percent in psycopg and must survive as one.
+#
+# The named form is why the hourly sweep died with 42601 "syntax error at or near %": it was not
+# matched here, so the % reached Postgres untouched.
+_PLACEHOLDER = re.compile(r"%%|%s|%\(([A-Za-z_][A-Za-z0-9_]*)\)s")
 
 
 class HttpSqlError(RuntimeError):
     pass
 
 
-def to_positional(sql: str) -> str:
-    """`... WHERE a = %s AND b = %s` -> `... WHERE a = $1 AND b = $2`."""
+def to_positional(sql: str) -> tuple[str, list[str] | None]:
+    """psycopg placeholders -> Postgres ones, plus the names if they were named.
+
+        WHERE a = %s AND b = %s          -> ($1, $2), None
+        VALUES (%(x)s, %(y)s)            -> ($1, $2), ["x", "y"]
+
+    The second element is how a dict of parameters becomes an ordered list: a name used twice is
+    bound twice, because $1 and $3 are separate parameters to Postgres even when they carry the
+    same value.
+    """
     n = 0
+    order: list[str] = []
 
     def sub(m: re.Match[str]) -> str:
         nonlocal n
         if m.group(0) == "%%":
             return "%"
         n += 1
+        if m.group(1) is not None:
+            order.append(m.group(1))
         return f"${n}"
 
-    return _PLACEHOLDER.sub(sub, sql)
+    out = _PLACEHOLDER.sub(sub, sql)
+    if order and len(order) != n:
+        # psycopg refuses this too, and for the same reason: there is no sane way to decide which
+        # value belongs to which slot, and guessing would bind the wrong one silently.
+        raise HttpSqlError("cannot mix %s and %(name)s placeholders in one statement")
+    return out, (order or None)
+
+
+def bind(params: Any, order: list[str] | None) -> list[Any]:
+    """Parameters -> the positional list the endpoint wants, adapted for JSON."""
+    if order is not None:
+        if not hasattr(params, "get"):
+            raise HttpSqlError("named placeholders need a mapping of parameters")
+        return [adapt(params[name]) for name in order]
+    return [adapt(p) for p in (params or [])]
 
 
 def adapt(value: Any) -> Any:
@@ -145,8 +173,8 @@ class HttpSql:
         return r.json()
 
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
-        return _typed(self._post({"query": to_positional(sql),
-                                  "params": [adapt(p) for p in (params or [])]}))
+        q, order = to_positional(sql)
+        return _typed(self._post({"query": q, "params": bind(params, order)}))
 
     def batch(self, queries: list[tuple[str, Sequence[Any] | None]],
               isolation: str = "ReadCommitted") -> list[list[dict[str, Any]]]:
@@ -158,7 +186,7 @@ class HttpSql:
         """
         if not queries:
             return []
-        body = {"queries": [{"query": to_positional(sql), "params": [adapt(p) for p in (params or [])]}
+        body = {"queries": [{"query": (qo := to_positional(sql))[0], "params": bind(params, qo[1])}
                             for sql, params in queries]}
         res = self._post(body, {"Neon-Batch-Isolation-Level": isolation})
         return [_typed(r) for r in res.get("results", [])]

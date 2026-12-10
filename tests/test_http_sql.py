@@ -18,14 +18,14 @@ from core.settings import get_settings
 
 # ----- the translation, which needs no database ---------------------------------------------------
 def test_psycopg_placeholders_become_positional_ones():
-    assert to_positional("SELECT * FROM t WHERE a=%s AND b=%s") == "SELECT * FROM t WHERE a=$1 AND b=$2"
+    assert to_positional("SELECT * FROM t WHERE a=%s AND b=%s") == ("SELECT * FROM t WHERE a=$1 AND b=$2", None)
 
 
 def test_an_escaped_percent_survives_as_a_percent():
     """`LIKE 'slip:%%'` appears in core/db.py. Turned into a parameter it would match nothing, and
     the proposals it is meant to exclude would silently come back."""
     assert to_positional("WHERE meeting_id NOT LIKE 'slip:%%' AND id=%s") == \
-        "WHERE meeting_id NOT LIKE 'slip:%' AND id=$1"
+        ("WHERE meeting_id NOT LIKE 'slip:%' AND id=$1", None)
 
 
 def test_values_are_adapted_the_way_psycopg_would_send_them():
@@ -167,3 +167,58 @@ def test_both_transports_exclude_each_other_is_not_claimed(both, db):
     with sock.try_lock("sync:mixed") as a, http.try_lock("sync:mixed") as b:
         assert a and b      # documents the limitation rather than hiding it
     http._exec("DELETE FROM locks WHERE name='sync:mixed'")
+
+
+# ----- named placeholders ------------------------------------------------------------------
+def test_named_placeholders_become_positional_ones():
+    """psycopg takes %(name)s with a dict. Untranslated, the % reaches Postgres and it answers
+    42601 syntax error at or near "%" -- which is exactly how the hourly sweep died."""
+    sql, order = to_positional("INSERT INTO t(a,b) VALUES (%(x)s,%(y)s)")
+    assert sql == "INSERT INTO t(a,b) VALUES ($1,$2)"
+    assert order == ["x", "y"]
+
+
+def test_a_name_used_twice_is_bound_twice():
+    sql, order = to_positional("SELECT %(a)s, %(b)s, %(a)s")
+    assert sql == "SELECT $1, $2, $3"
+    assert order == ["a", "b", "a"]
+
+
+def test_positional_sql_reports_no_order():
+    sql, order = to_positional("SELECT * FROM t WHERE a=%s")
+    assert sql == "SELECT * FROM t WHERE a=$1" and order is None
+
+
+def test_the_two_styles_are_not_mixed():
+    """psycopg refuses this too. Silently picking one would bind the wrong values."""
+    with pytest.raises(Exception, match="mix"):
+        to_positional("SELECT %s, %(a)s")
+
+
+def test_the_two_statements_with_named_parameters_work_over_http(both, db):
+    """The regression in full. insert_followups and ensure_people are the only two statements
+    that bind a dict, and both died over HTTP with 42601 before the translator knew the form.
+
+    insert_followups is what the hourly sweep calls, so this failure meant no follow-up was ever
+    inserted or sent from a sandbox with no socket -- silently, apart from one error line.
+    """
+    from datetime import datetime, timezone
+
+    _sock, http = both
+    http.upsert_tasks([__import__("core.models", fromlist=["Task"]).Task(
+        "t-http-named", "Chase me", "Asha", None, 1)])
+
+    new = http.insert_followups([{
+        "entity_id": "t-http-named", "kind": "due_soon", "step": 0,
+        "dedupe_key": "http-named-1", "due_at": datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc),
+        "recipient_role": "owner", "text": "Due tomorrow", "severity": "info"}])
+    assert len(new) == 1 and new[0]["dedupe_key"] == "http-named-1"
+
+    # the dedupe key is the whole point: a second insert must add nothing
+    assert http.insert_followups([{
+        "entity_id": "t-http-named", "kind": "due_soon", "step": 0,
+        "dedupe_key": "http-named-1", "due_at": datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc),
+        "recipient_role": "owner", "text": "Due tomorrow", "severity": "info"}]) == []
+
+    http.ensure_people([{"id": "http-named-person", "name": "Named Over Http", "email": None}])
+    assert any(p.id == "http-named-person" for p in http.load_people())
