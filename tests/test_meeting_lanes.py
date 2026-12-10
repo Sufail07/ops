@@ -142,6 +142,11 @@ class FakeDb:
     def meeting_bot_by(self, column, value):
         return next((r for r in self.rows.values() if r.get(column) == value), None)
 
+    def load_people(self):
+        """Empty is the honest default here: these tests are about lane routing and page shape,
+        and nobody in them has a Notion account to be assigned to."""
+        return []
+
 
 def lanes(team_rows=(), founder_rows=()):
     def lane(name, rows):
@@ -182,9 +187,17 @@ class FakeNotion:
         self.created.append((ds, properties, children or []))
         return {"id": "page-1"}
 
-    def append_blocks(self, page_id, children):
+    def append_blocks(self, page_id, children, after=None):
         self.appended.append((page_id, children))
         return len(children)
+
+    def append_block(self, page_id, block):
+        """The transcript toggle. Returns an id so the transcript can be nested inside it."""
+        self.appended.append((page_id, [block]))
+        return {"id": f"block-{len(self.appended)}", **block}
+
+    def child_blocks(self, page_id):
+        return []
 
 
 def built_lane(name=TEAM):
@@ -208,20 +221,41 @@ def test_the_page_is_written_to_the_lanes_own_meeting_notes_database():
     assert lane.notion.created[0][0] == "M-founder"
 
 
-def test_a_long_meeting_is_created_then_appended_rather_than_rejected():
-    """create_page takes at most 100 children; a 101st is a 400, not a truncation."""
+def test_a_long_meeting_is_batched_rather_than_rejected():
+    """The limit that made this test necessary has not moved: Notion takes at most 100 children
+    per request and a 101st is a 400, not a truncation. What changed is where the transcript
+    goes -- into a collapsed toggle rather than onto the page -- so the batching is now checked
+    on the toggle."""
     lane = built_lane()
     ingest.create_meeting_page(lane, "Long one", date(2026, 12, 8),
                                [Utterance(f"P{i % 3}", f"point {i}") for i in range(250)])
     _, _, children = lane.notion.created[0]
-    assert len(children) == 100
-    assert [len(c) for _, c in lane.notion.appended] == [100, 50]
+    assert len(children) <= 100, "create_page cannot take more than 100 children"
+    into_toggle = [c for target, c in lane.notion.appended if target.startswith("block-")]
+    assert sum(len(c) for c in into_toggle) == 250, "every turn has to land somewhere"
+    # The 100-per-request batching itself belongs to NotionClient.append_blocks, which does it
+    # inside one call; asserting it here would only be asserting against this stub.
 
 
-def test_a_short_meeting_needs_no_append_call():
+def test_the_transcript_is_collapsed_under_a_toggle():
+    """So the page opens on what was decided rather than on forty minutes of speech. page_text
+    recurses into children, so the extractor still reads all of it."""
     lane = built_lane()
     ingest.create_meeting_page(lane, "Quick", date(2026, 12, 8), [Utterance("A", "Done.")])
-    assert lane.notion.appended == []
+    targets = [t for t, _ in lane.notion.appended]
+    kinds = [c[0]["type"] for _, c in lane.notion.appended]
+    assert "toggle" in kinds, "the transcript was put on the page flat"
+    assert any(t.startswith("block-") for t in targets), "nothing was nested inside the toggle"
+
+
+def test_the_page_leads_with_a_summary_heading():
+    """The anchor the extractor writes under later. Notion can insert after a block but never
+    before one, so without this the summary could only ever land below the transcript."""
+    lane = built_lane()
+    ingest.create_meeting_page(lane, "Quick", date(2026, 12, 8), [Utterance("A", "Done.")])
+    _, _, children = lane.notion.created[0]
+    assert children[-1]["type"] == "heading_2"
+    assert children[-1]["heading_2"]["rich_text"][0]["text"]["content"] == ingest.SUMMARY_HEADING
 
 
 def test_a_recording_link_leads_the_page_when_there_is_one():

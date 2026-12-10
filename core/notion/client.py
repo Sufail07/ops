@@ -67,16 +67,50 @@ class NotionClient:
             body["children"] = children
         return self._request("POST", "/pages", body)
 
-    def append_blocks(self, page_id: str, children: list[dict]) -> int:
-        """Add blocks to the end of an existing page, in batches of 100.
+    def append_blocks(self, page_id: str, children: list[dict], after: str | None = None) -> int:
+        """Add blocks to an existing page, in batches of 100.
 
         create_page accepts at most 100 children, so anything longer -- an hour of transcript is
         roughly 30 blocks, three hours is not -- has to arrive in pieces. The batching is not an
         optimisation: a 101st child is a 400 from Notion, not a silent truncation.
+
+        `after` places them directly below an existing block instead of at the end. Notion has no
+        "before", which is why the meeting page is created with a Summary heading already in it:
+        the summary arrives later, from the extractor, and needs somewhere above the transcript to
+        land. Successive batches chain so they stay in order rather than reversing.
         """
+        cursor = after
         for i in range(0, len(children), 100):
-            self._request("PATCH", f"/blocks/{page_id}/children", {"children": children[i:i + 100]})
+            batch = children[i:i + 100]
+            body: dict[str, Any] = {"children": batch}
+            if cursor:
+                body["after"] = cursor
+            res = self._request("PATCH", f"/blocks/{page_id}/children", body)
+            if cursor and res.get("results"):
+                cursor = res["results"][-1]["id"]
         return len(children)
+
+    def child_blocks(self, page_id: str) -> list[dict]:
+        """The first-level blocks of a page. Used to find a block by what it is rather than by an
+        id we would otherwise have to store."""
+        out: list[dict] = []
+        cursor = None
+        while True:
+            res = self._request("GET", f"/blocks/{page_id}/children",
+                                params={"page_size": 100, **({"start_cursor": cursor} if cursor else {})})
+            out += res["results"]
+            if not res.get("has_more"):
+                return out
+            cursor = res["next_cursor"]
+
+    def append_block(self, page_id: str, block: dict) -> dict:
+        """Append one block and return it, id included.
+
+        create_page does not hand back the children it made, so a block we intend to put things
+        inside later -- a collapsed transcript toggle -- has to be created this way to learn its
+        id. Appending to a block id and to a page id are the same call to Notion.
+        """
+        return self._request("PATCH", f"/blocks/{page_id}/children", {"children": [block]})["results"][0]
 
     def archive_page(self, page_id: str) -> dict:
         return self._request("PATCH", f"/pages/{page_id}", {"in_trash": True})
