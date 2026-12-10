@@ -16,4 +16,6 @@ graphify-out/
 *.egg-info/
 .env-test
 .env*
+# the template is names only, never values, and is meant to be committed
+!.env.example
 extraction.json

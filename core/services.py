@@ -122,6 +122,8 @@ def sweep(db: Database, notifier: Notifier, grace_seconds: float = 60) -> dict[s
             except Exception as e:  # noqa: BLE001
                 log.warning("meeting notice for %s not posted: %s", mid, e)
                 continue
+            if not getattr(notifier, "delivers", True):
+                continue            # printed, not posted: leave it for a run that can post
             db.mark_card_sent(mid)
             cards += 1
     return {**out, "cards": cards}

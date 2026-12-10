@@ -151,3 +151,22 @@ def test_absent_columns_are_dropped_rather_than_sent(drafts):
     props = T.task_props({"local_id": "t1", "title": "x", "owner": "Nobody Known"},
                          [], status="Draft", note="n", meeting_page_id="mtg-1")
     assert None not in props and all(k for k in props)
+
+
+# ----- a printed notice is not a sent one --------------------------------------------------
+def test_a_notifier_that_only_prints_does_not_mark_the_notice_sent(db, drafts):
+    """The footgun this closes. A run with no Slack token falls back to printing, and printing
+    'succeeds' exactly like posting -- so the notice was marked delivered and then became
+    invisible to the sweep whose entire job is retrying it. Nobody told, nothing to find.
+    """
+    from core.notifier import ConsoleNotifier, MemoryNotifier
+    import core.services as services
+
+    db.save_proposals("mtg-quiet", [{"local_id": "t1", "title": "Do it", "meeting_title": "Weekly"}])
+    assert len(db.unposted_cards(0)) == 1
+
+    services.sweep(db, ConsoleNotifier(), grace_seconds=0)
+    assert len(db.unposted_cards(0)) == 1, "a printed notice must stay claimable"
+
+    services.sweep(db, MemoryNotifier(), grace_seconds=0)
+    assert db.unposted_cards(0) == [], "a delivered notice should not be offered again"

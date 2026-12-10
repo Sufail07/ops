@@ -6,6 +6,11 @@ from core.alerts.format import Alert
 
 
 class Notifier(Protocol):
+    # Does this notifier actually reach a person? A printed message "succeeds" exactly like a
+    # posted one, so without this a run with no Slack token marks its notice delivered and the
+    # sweep that exists to retry it can never find it again. Nobody is told, and nothing knows.
+    delivers: bool
+
     def send(self, alert: Alert) -> None: ...
 
     def send_proposals(self, meeting_id: str, title: str, rows: list, goal_names: dict[str, str]) -> None: ...
@@ -14,6 +19,8 @@ class Notifier(Protocol):
 
 
 class ConsoleNotifier:
+    delivers = False        # a terminal nobody is watching in production
+
     def send(self, alert: Alert) -> None:
         print(f"\n--- ALERT to {alert.owner or 'team lead'} [{alert.severity}] ---\n{alert.text}", flush=True)
 
@@ -23,6 +30,8 @@ class ConsoleNotifier:
 
 
 class MemoryNotifier:
+    delivers = True         # a list the test then asserts on: delivery, for its purposes
+
     def __init__(self) -> None:
         self.sent: list[Alert] = []
         self.proposal_cards: list[tuple[str, str, list]] = []

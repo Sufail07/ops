@@ -19,6 +19,8 @@ log = logging.getLogger("ops.slack")
 
 
 class SlackNotifier:
+    delivers = True
+
     def __init__(self, db: Database, bot_token: str, alerts_channel: str | None, client: Any | None = None,
                  people_ttl: float = 60.0, *, never_broadcast: bool = False,
                  approver_dms: Sequence[str] = (), lane: str = TEAM):
