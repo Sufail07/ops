@@ -25,6 +25,9 @@ export interface Env {
   FOUNDER_DATABASE_URL?: string  // founder lane, same
   RECALL_WEBHOOK_SECRET?: string // whsec_..., the WORKSPACE verification secret
   SONIOX_CALLBACK_SECRET?: string
+  // The one-time verification_token Notion posts when a subscription is created. It is
+  // both the proof we own this endpoint and the key every later delivery is signed with.
+  NOTION_WEBHOOK_SECRET?: string
   // Channel -> lane for dropped recordings, comma separated. Channel ids are not secrets, so these
   // are plain vars; Python re-derives the same mapping and refuses a row that disagrees.
   TEAM_UPLOAD_CHANNELS?: string
@@ -166,6 +169,74 @@ async function recallDoor(req: Request, env: Env, ctx: ExecutionContext): Promis
 }
 
 /**
+ * Notion signs the raw body with the verification token it handed us at subscription time:
+ * X-Notion-Signature = "sha256=" + HMAC-SHA256(body, verification_token).
+ *
+ * Mirrors verify_notion_signature in core/app.py, which is where this scheme was first written
+ * and is covered by tests. If the two ever disagree, the Python one is right.
+ */
+async function verifyNotion(raw: string, headers: Headers, secret: string | undefined): Promise<string | null> {
+  const offered = headers.get('x-notion-signature')
+  if (!secret) return 'no Notion verification token is configured'
+  if (!offered) return 'missing signature header'
+
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw))
+  const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  return sameSignature(`sha256=${hex}`, offered) ? null : 'signature mismatch'
+}
+
+// Notion events worth waking a session for. A property changing is how somebody approves a task
+// -- moving it out of Draft -- and noticing that in seconds rather than on the next half-hourly
+// sweep is the entire reason this endpoint exists.
+//
+// Everything else Notion sends is still queued and still recorded; it just does not justify a
+// whole cloud session. Somebody fixing a typo in a meeting note is not news.
+const NOTION_NEEDS_WORK = new Set(['page.properties_updated'])
+
+/**
+ * Notion's door.
+ *
+ * The first request is special and unsigned: on creating a subscription Notion posts a
+ * verification_token once, to prove it can reach us. There is no secret to check it against yet,
+ * so it is answered 200 and logged -- the token then has to be set as NOTION_WEBHOOK_SECRET by
+ * hand. Refusing it would leave the subscription permanently unverifiable.
+ */
+async function notionDoor(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const raw = await req.text()
+  let body: any
+  try {
+    body = JSON.parse(raw || '{}')
+  } catch {
+    return new Response('body is not JSON', { status: 400 })
+  }
+
+  if (body.verification_token) {
+    // Printed, never stored: this runs once, by a person who is watching the logs for it.
+    console.log('notion verification_token received; set it as NOTION_WEBHOOK_SECRET')
+    return new Response('', { status: 200 })
+  }
+
+  const bad = await verifyNotion(raw, req.headers, env.NOTION_WEBHOOK_SECRET)
+  if (bad) return new Response(bad, { status: 401 })
+
+  const event = String(body.type ?? 'unknown')
+  // Notion has no lane stamp -- a page belongs to whichever workspace the subscription is on, and
+  // a confidential workspace has its own integration and so its own subscription. Team is the
+  // only thing this Worker can honestly say; Python resolves the page against its own database
+  // and refuses anything it cannot place, exactly as it does for a Recall bot.
+  await queueMeeting(env, 'team', {
+    source: 'notion',
+    event,
+    eventId: String(body.id ?? crypto.randomUUID()),
+    payload: body,
+  })
+  if (NOTION_NEEDS_WORK.has(event)) ctx.waitUntil(fireRoutine(env, `A Notion ${event} event arrived.`))
+  return new Response('', { status: 200 })
+}
+
+/**
  * Soniox's door. Nothing is read out of the body on purpose: Soniox does not publish the shape of
  * what it posts, and a transcript that is finished and paid for must not be stranded because we
  * could not parse a callback. The drain polls for finished jobs regardless; this endpoint exists
@@ -298,6 +369,7 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
     const path = new URL(req.url).pathname
     if (path === '/recall') return await recallDoor(req, env, ctx)
     if (path === '/soniox') return await sonioxDoor(req, env)
+    if (path === '/notion') return await notionDoor(req, env, ctx)
 
     const raw = await req.text()
     const bad = await verify(req, raw, env.SLACK_SIGNING_SECRET)

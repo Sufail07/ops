@@ -126,6 +126,43 @@ def _reconcile_proposals(db: Database, task_pages: list[dict], res: SyncResult) 
     res.decided_in_notion = done     # not a warning: this is the flow working, not a data problem
 
 
+def reconcile_page(lane: Lane, page_id: str) -> str:
+    """One Notion page changed. Record a decision if that is what the change was.
+
+    This is the webhook's whole reason to exist. The half-hourly sweep already notices somebody
+    moving a task out of Draft -- this only makes it seconds instead, by looking at the one page
+    that changed rather than the whole board.
+
+    Deliberately narrow. It decides proposals and nothing else: it does not sync, re-rank, or
+    alert, because a webhook fires on every property change anybody makes and most of them mean
+    nothing to us. The sweep remains what keeps the cache true.
+    """
+    if not m.STATUS_DRAFT:
+        return "drafts are not configured; nothing to reconcile"
+    waiting = lane.db.proposals_by_page([page_id])
+    if not waiting:
+        return "not a proposal awaiting a decision"
+
+    page = lane.notion._request("GET", f"/pages/{page_id}")
+    if page.get("in_trash") or page.get("archived"):
+        status = "Rejected"          # binned counts as discarded, not as finished
+    elif m.is_ignored(page):
+        name = ((m._prop(page, m.T_STATUS).get("status") or {}).get("name") or "").strip()
+        if m.STATUS_REJECTED and name.casefold() == m.STATUS_REJECTED.casefold():
+            status = "Rejected"
+        else:
+            return "still a draft"   # the common case: somebody edited a draft without deciding it
+    else:
+        status = "Approved"
+
+    row = waiting[page_id]
+    # No guard against a repeat delivery is needed: proposals_by_page returns only the undecided,
+    # so a retry finds nothing above and never reaches here. decide_proposal is itself a
+    # once-only move, which is the second line of defence.
+    lane.db.decide_proposal(row["meeting_id"], row["local_id"], status, "notion")
+    return f"{row['local_id']} {status.lower()}"
+
+
 def _sync_people(db: Database, notion: NotionClient, tasks: list[Task], known: list, res: SyncResult) -> None:
     try:
         users = [u for u in notion.list_users() if u.get("type") == "person"]

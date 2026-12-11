@@ -172,6 +172,19 @@ def handle(rt: Runtime, cfg: Settings, queued_in: Lane, event: dict[str, Any], t
             return "calendar disconnected"
         return "calendar updated"
 
+    if event.get("source") == "notion" or name.startswith(("page.", "data_source.", "comment.")):
+        # Notion events have no bot and must not reach resolve(), which looks for one and refuses
+        # what it cannot place. That refusal is right for a Recall webhook and wrong here: a page
+        # changing is not a meeting.
+        if name != "page.properties_updated":
+            return f"ignored {name}"
+        page_id = ((payload.get("entity") or {}).get("id")
+                   or (payload.get("data") or {}).get("id") or "")
+        if not page_id:
+            return "notion event carried no page id"
+        from core.notion.sync import reconcile_page  # noqa: PLC0415
+        return reconcile_page(queued_in, page_id)
+
     hit = resolve(rt, payload)
     if hit is None:
         # Not an error we can act on: a bot nobody here scheduled, or a lane this process did not
