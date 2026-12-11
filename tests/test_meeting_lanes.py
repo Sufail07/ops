@@ -48,7 +48,25 @@ def test_the_bot_itself_asks_for_no_transcription_at_all():
     there is a 400, and configuring transcription at bot-create time is what selects real-time
     transcription in the first place. Post-meeting transcription is requested separately, once
     recording.done says the audio exists."""
-    assert bot_config(CFG, TEAM, "cal-team")["recording_config"] == {}
+    assert "transcript" not in bot_config(CFG, TEAM, "cal-team")["recording_config"]
+
+
+def test_the_bot_records_audio_and_not_video():
+    """Nothing downstream reads the video. A 41-minute call was a 161 MB mixed MP4 kept forever,
+    against a 36 KB transcript -- and the transcript is the only artifact the pipeline uses."""
+    rc = bot_config(CFG, TEAM, "cal-team")["recording_config"]
+    assert rc["video_mixed_mp4"] is None, "a null here is what switches the video off"
+    assert rc["audio_mixed_mp3"] == {}
+
+
+def test_asking_for_audio_does_not_touch_how_speakers_are_identified():
+    """Participant names come from perfect diarization, which needs the meeting PLATFORM to
+    support separate audio streams -- not a video artifact, and not anything in the bot config.
+    The request for it belongs on Create Async Transcript, and has to stay there."""
+    rc = bot_config(CFG, TEAM, "cal-team")["recording_config"]
+    assert "diarization" not in rc
+    assert transcript_config("soniox_async", "stt-async-v6", ("en",))["diarization"] == {
+        "use_separate_streams_when_available": True}
 
 
 def test_the_language_hints_cover_all_three_languages_people_actually_mix():

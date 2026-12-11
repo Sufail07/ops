@@ -56,7 +56,16 @@ def bot_config(cfg: Settings, lane: str, calendar_id: str) -> dict[str, Any]:
         # conversation) and is requested separately once recording.done arrives. See
         # core/meetings/drain.py:_start_transcript, which is where transcript_config is used.
         # A bot with no transcript config still records; that recording is all async needs.
-        "recording_config": {},
+        #
+        # Audio only. Nothing downstream has ever used the video: the transcript is what becomes
+        # the meeting page, and a mixed MP4 of a 41-minute call is 161 MB kept forever against a
+        # transcript of 36 KB. Dropping it costs nothing the pipeline reads.
+        #
+        # This does NOT cost participant names. Perfect diarization needs the meeting platform to
+        # support separate audio streams -- which Google Meet, Zoom and Teams do for async
+        # transcription -- not a video artifact. The request for it stays where it belongs, on
+        # Create Async Transcript (see transcript_config).
+        "recording_config": {"video_mixed_mp4": None, "audio_mixed_mp3": {}},
     }
 
 
