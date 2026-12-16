@@ -15,10 +15,11 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from core import services
+from core.followups.hours import WorkingHours
 from core.lane import TEAM, Lane
 from core.models import Person, Task
 from core.notion import mapping as m
@@ -27,6 +28,10 @@ from core.runtime import Runtime
 from core.settings import Settings
 
 log = logging.getLogger("ops.slack.actions")
+
+HELP = ("*Ops Brain*\n• `/ops plan` — your top priorities\n• `/ops why <task>` — why a task ranks where it does\n"
+        "• `/join <meeting link>` — send the notetaker into a call that is happening now\n"
+        "Tap the buttons on alerts to mark work done, confirm it is on track, or propose a new date.")
 
 UUID = re.compile(r"^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", re.I)
 
@@ -333,3 +338,94 @@ def why_task(rt: Runtime, query: str, today: date) -> str:
     if a.reasons:
         out.append("Because: " + "; ".join(a.reasons))
     return "\n".join(out)
+
+
+# ----- /join ---------------------------------------------------------------------------------
+# Long enough that a second person in the same call is clearly a duplicate, short enough that a
+# meeting which genuinely restarts (the bot was removed, the link reused for the next slot) can be
+# recorded again without waiting.
+DEDUPE_WINDOW = timedelta(minutes=15)
+
+
+def join_meeting(rt: Runtime, cfg: Settings, slack_uid: str, channel_id: str | None, text: str,
+                 now: datetime | None = None) -> ActionResult:
+    """`/join <meeting link> [title]` -- send the notetaker into a call happening right now.
+
+    The channel decides the lane, the same structural rule a dropped recording follows
+    (Settings.lane_for_upload_channel). It differs in one knowing way: an unmapped channel falls
+    back to the team lane instead of stopping, because both channel lists ship empty and the
+    alternative is a command that does nothing until somebody configures it. Every reply therefore
+    names the lane it chose -- see core/meetings/invite.lane_note -- so a founder who runs this
+    somewhere unmapped finds out while the call is still running.
+    """
+    from core.meetings import invite as I  # noqa: PLC0415  keeps httpx out of the Slack import path
+
+    now = now or datetime.now(timezone.utc)
+    url, title = I.parse_meeting_url(text)
+    if not url:
+        return ActionResult(False, "Give me a meeting link to join, like "
+                                   "`/join https://meet.google.com/abc-defg-hij`.\n"
+                                   f"I can join {I.SUPPORTED}.")
+    if not cfg.recall_api_key:
+        return ActionResult(False, "No notetaker is configured (RECALL_API_KEY is not set), so I "
+                                   "cannot join meetings yet.")
+
+    lane_name = cfg.lane_for_upload_channel(channel_id) or TEAM
+    lane = rt.active_lanes().get(lane_name)
+    if lane is None:
+        # The founder lane is only built when all seven settings are present. Falling back to team
+        # here would file a founder meeting in the shared workspace, which is the one outcome the
+        # lane split exists to prevent -- so this stops instead.
+        return ActionResult(False, f"This channel belongs to the {lane_name} lane, which is not "
+                                   f"configured in this process. I will not file it anywhere else.")
+    if lane.confidential and slack_uid not in lane.approvers:
+        # is_approver's "nobody is a lead, so let anyone through" bootstrap must not apply to
+        # pointing a notetaker at a founder conversation.
+        return ActionResult(False, "Only a founder can send the notetaker into a founder meeting.")
+
+    if (seen := lane.db.recent_bot_for_url(url, now - DEDUPE_WINDOW)):
+        mins = max(0, int((now - seen["created_at"]).total_seconds() // 60))
+        who = seen.get("requested_by")
+        ago = "just now" if mins < 1 else f"{mins} minute{'s' if mins != 1 else ''} ago"
+        return ActionResult(False, f"I'm already in that call — the notetaker was sent {ago}"
+                                   + (f" by {who}." if who else ".")
+                                   + f"\n{I.lane_note(lane)}")
+
+    person, _ = _who(lane, slack_uid)
+    res = I.send_notetaker(cfg, lane, url, requested_by=person.name if person else slack_uid,
+                           title=title, now=now)
+    lane.db.append_event("meeting.notetaker_sent" if res.ok else "meeting.notetaker_failed",
+                         res.bot_id, {"url": url, "via": "slack", "channel": channel_id},
+                         person.name if person else slack_uid)
+    return ActionResult(res.ok, res.text, {"lane": lane.name, "bot_id": res.bot_id, "url": url})
+
+
+def run_command(rt: Runtime, cfg: Settings, command: dict[str, Any]) -> ActionResult:
+    """One slash command -> one ActionResult. The single dispatch both transports call.
+
+    Socket Mode reaches it through core/slack/app.py and the deployed doorbell reaches it through
+    core/slack/drain.py. Keeping one function is what stopped `/ops` working in only one of them:
+    the drain had no command branch at all, so every `/ops` typed in production answered
+    "I don't know how to handle '/ops'".
+    """
+    text = (command.get("text") or "").strip()
+    # `/join <url>` and `/ops join <url>` are the same command. Slack ships a built-in `/invite`
+    # that cannot be overridden, and a bare `/join` is generic enough that another workspace app
+    # could claim it (commands are not namespaced; most-recently-installed wins), so the `/ops`
+    # form is the fallback that needs no code change if either happens.
+    if (command.get("command") or "").lstrip("/") == "join":
+        text = f"join {text}"
+
+    uid = command.get("user_id") or ""
+    today = WorkingHours.from_settings(cfg).local_today(datetime.now(timezone.utc))
+    if text in ("", "help"):
+        return ActionResult(True, HELP)
+    if text == "plan":
+        return ActionResult(True, my_plan(rt, uid, today))
+    if text.startswith("why "):
+        return ActionResult(True, why_task(rt, text[4:].strip(), today))
+    if text == "join":
+        return join_meeting(rt, cfg, uid, command.get("channel_id"), "")
+    if text.startswith("join "):
+        return join_meeting(rt, cfg, uid, command.get("channel_id"), text[5:].strip())
+    return ActionResult(False, "I don't know that command.\n" + HELP)

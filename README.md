@@ -155,12 +155,22 @@ python scripts/tick.py --sweep      # redeliver the outbox only
 
 ## Meetings
 
+From Slack, in the channel the meeting belongs to:
+
+```
+/join https://meet.google.com/abc-defg-hij   Monday standup
+```
+
+or from a checkout:
+
 ```bash
 python scripts/record_meeting.py --url https://meet.google.com/abc-defg-hij
 python scripts/connect_calendar.py --lane team --client-id … --client-secret …
 ```
 
-The first sends the notetaker into a call happening now. The second connects a mailbox's calendar once, so the bot joins whatever that address is invited to — which makes inviting it the signal that a meeting should be recorded.
+The first two send the notetaker into a call happening now — the same bot, the same recording config, the same `meeting_bots` row, so nothing downstream can tell them apart (`core/meetings/invite.py`). The last connects a mailbox's calendar once, so the bot joins whatever that address is invited to — which makes inviting it the signal that a meeting should be recorded.
+
+`/join` takes its lane from the channel it was typed in, the same rule a dropped recording follows. It is also the one place with a default: a channel nobody mapped falls back to `team` rather than refusing, because otherwise the command does nothing until the channel lists are filled in. Every reply names the lane it chose, so a founder who runs it somewhere unmapped sees where the notes are going while the call is still running. `/ops join <link>` is the same command — Slack ships `/invite` as a built-in and will not let an app take that name.
 
 Two things that cost an afternoon if missed: Google's consent screen must be **Published or Internal**, or refresh tokens expire after seven days and recordings silently stop; and the lane is decided from the calendar an event arrived on, **before anybody speaks**, so each lane needs its own mailbox.
 

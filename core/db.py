@@ -350,25 +350,33 @@ class Database:
     def record_meeting_bot(self, bot_id: str, lane: str, *, source: str = "recall",
                            calendar_id: str | None = None, calendar_event_id: str | None = None,
                            title: str | None = None, starts_at: datetime | None = None,
-                           roster: list[str] | None = None) -> None:
+                           roster: list[str] | None = None, meeting_url: str | None = None,
+                           requested_by: str | None = None) -> None:
         """Remember which lane this bot belongs to, before the meeting happens.
 
         This row is the lane boundary. It is written from the calendar that was invited or the
         Slack channel a file landed in -- never from anything said in the meeting -- and it is
         written into one lane's database only. Lookups later ask *this* database, so a webhook that
         arrives against the wrong lane finds nothing and is refused.
+
+        `meeting_url` and `requested_by` are the ad-hoc path's only provenance (see migration
+        0009), and both are COALESCEd rather than overwritten: a bot sent from Slack and later
+        matched to a calendar event must not have the record of who sent it blanked by a sync that
+        knows nothing about it.
         """
         self._exec("""INSERT INTO meeting_bots(bot_id, lane, source, calendar_id, calendar_event_id,
-                                               title, starts_at, roster)
-                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                                               title, starts_at, roster, meeting_url, requested_by)
+                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                       ON CONFLICT (bot_id) DO UPDATE SET
                           calendar_id = EXCLUDED.calendar_id,
                           calendar_event_id = EXCLUDED.calendar_event_id,
                           title = COALESCE(EXCLUDED.title, meeting_bots.title),
                           starts_at = EXCLUDED.starts_at,
-                          roster = EXCLUDED.roster""",
+                          roster = EXCLUDED.roster,
+                          meeting_url = COALESCE(EXCLUDED.meeting_url, meeting_bots.meeting_url),
+                          requested_by = COALESCE(EXCLUDED.requested_by, meeting_bots.requested_by)""",
                    (bot_id, lane, source, calendar_id, calendar_event_id, title, starts_at,
-                    Jsonb(roster or [])))
+                    Jsonb(roster or []), meeting_url, requested_by))
 
     def unfinished_transcriptions(self, source: str = "soniox") -> list[dict[str, Any]]:
         """Meetings whose transcript was asked for but never landed.
@@ -397,6 +405,22 @@ class Database:
             raise ValueError(f"not a lookup column: {column!r}")
         rows = self._exec(f"SELECT * FROM meeting_bots WHERE {column} = %s ORDER BY created_at DESC LIMIT 1",
                           (value,))
+        return rows[0] if rows else None
+
+    def recent_bot_for_url(self, meeting_url: str, since: datetime) -> dict[str, Any] | None:
+        """The last notetaker sent to this link since `since`, if there was one.
+
+        Guards the one mistake `/join` makes easy: two people in the same call both sending the
+        bot, or one person pressing enter twice because Slack's ack is quiet. Recall accepts both
+        happily and two notetakers walk in, which every participant can see.
+
+        A time window rather than a unique index on purpose -- a standing link is legitimately
+        recorded again every week, so the question is "am I in this call *now*", not "have I ever
+        been".
+        """
+        rows = self._exec("""SELECT * FROM meeting_bots
+                             WHERE meeting_url = %s AND created_at >= %s
+                             ORDER BY created_at DESC LIMIT 1""", (meeting_url, since))
         return rows[0] if rows else None
 
     def update_meeting_bot(self, bot_id: str, **fields: Any) -> None:

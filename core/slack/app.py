@@ -19,8 +19,7 @@ from core.slack import actions as A
 from core.slack import blocks as B
 
 log = logging.getLogger("ops.slack")
-HELP = ("*Ops Brain*\n• `/ops plan` — your top priorities\n• `/ops why <task>` — why a task ranks where it does\n"
-        "Tap the buttons on alerts to mark work done, confirm it is on track, or propose a new date.")
+HELP = A.HELP      # kept importable from here: this is where it lived before the dispatch moved
 
 
 def _today(cfg: Settings) -> date:
@@ -142,15 +141,13 @@ def handle_proposal_button(rt: Runtime, cfg: Settings, approve: bool, scope: str
 
 
 def handle_command(rt: Runtime, cfg: Settings, command: dict) -> str:
-    text = (command.get("text") or "").strip()
-    uid = command["user_id"]
-    if text in ("", "help"):
-        return HELP
-    if text == "plan":
-        return A.my_plan(rt, uid, _today(cfg))
-    if text.startswith("why "):
-        return A.why_task(rt, text[4:].strip(), _today(cfg))
-    return "I don't know that command.\n" + HELP
+    """The Socket Mode face of core/slack/actions.run_command.
+
+    The dispatch itself lives in actions.py because the deployed path does not come through Bolt at
+    all -- it arrives as a queued row in core/slack/drain.py -- and two copies of it meant `/ops`
+    worked locally and answered "I don't know how to handle '/ops'" in production.
+    """
+    return A.run_command(rt, cfg, command).text
 
 
 # ----- Bolt wiring -------------------------------------------------------------------------------
@@ -192,14 +189,17 @@ def build_bolt_app(rt: Runtime, cfg: Settings, client: Any | None = None):
             log.exception("slip submit failed")
             client.chat_postMessage(channel=body["user"]["id"], text="Something went wrong sending that request. Please try again.")
 
-    @app.command("/ops")
-    def _ops(ack, command, respond):
-        ack()
-        try:
-            respond(handle_command(rt, cfg, command))
-        except Exception:  # noqa: BLE001
-            log.exception("/ops failed")
-            respond("Something went wrong on my side. Please try again.")
+    # Both names reach the same dispatch. `/invite` is not among them: Slack ships it as a built-in
+    # ("add someone to a channel") and a custom command cannot take that name.
+    for name in ("/ops", "/join"):
+        @app.command(name)
+        def _command(ack, command, respond):
+            ack()
+            try:
+                respond(handle_command(rt, cfg, command))
+            except Exception:  # noqa: BLE001
+                log.exception("%s failed", command.get("command"))
+                respond("Something went wrong on my side. Please try again.")
 
     return app
 

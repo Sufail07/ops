@@ -76,6 +76,15 @@ def run_click(rt: Runtime, cfg: Settings, click: dict[str, Any], today: date) ->
     uid, payload = click["slack_user_id"], click["payload"]
     verb, lane, target = B.parse_action_id(click["action_id"] or "")
 
+    if click["kind"] == "command":
+        # A slash command has no action_id to parse -- the Worker stores the command name there, so
+        # `/ops` fell through to the verb dispatch below and answered "I don't know how to handle
+        # '/ops'". Every slash command typed in the deployed path did that, silently, because
+        # nothing in this file knew commands existed.
+        #
+        # `payload` is the Worker's Object.fromEntries(form): command, text, user_id, channel_id.
+        return A.run_command(rt, cfg, payload)
+
     if click["kind"] == "view_submission":
         # The Slipping modal. The Worker opened it with a static view; the values arrive here.
         values = payload["view"]["state"]["values"]

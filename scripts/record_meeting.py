@@ -18,6 +18,7 @@ to admit the bot**. It will sit there until they do, and then leave.
 from __future__ import annotations
 
 import argparse
+import getpass
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,8 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.lane import FOUNDER, TEAM  # noqa: E402
-from core.meetings.recall import RecallClient  # noqa: E402
-from core.meetings.schedule import bot_config  # noqa: E402
+from core.meetings.invite import SUPPORTED, default_title, is_meeting_url, send_notetaker  # noqa: E402
 from core.runtime import get_runtime  # noqa: E402
 from core.settings import get_settings  # noqa: E402
 
@@ -53,28 +53,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     now = datetime.now(timezone.utc)
-    title = args.title or f"Meeting {now.astimezone().strftime('%d %b %H:%M')}"
-    body = bot_config(cfg, args.lane, "")      # no calendar: the lane came from --lane
-    client = RecallClient(cfg.recall_api_key, cfg.recall_region)
-    bot = client.create_bot(args.url, body["bot_name"], body["metadata"], body["recording_config"])
-    bot_id = bot.get("id")
-    if not bot_id:
-        print(f"Recall accepted the request but named no bot: {bot}", file=sys.stderr)
-        return 1
+    title = args.title or default_title(now)
+    if not is_meeting_url(args.url):
+        print(f"that is not a meeting link I can join; I can join {SUPPORTED}", file=sys.stderr)
+        return 2
 
+    # The same call `/join` makes in Slack. Sharing it is the point: a second copy of the Recall
+    # request here is how the recording config drifts between the two ways in.
     try:
-        lane.db.record_meeting_bot(bot_id, args.lane, source="adhoc", title=title, starts_at=now)
-    except Exception as e:  # noqa: BLE001
-        # The bot is already on its way. Without this row the webhooks cannot be resolved to a
-        # lane and the meeting is refused, so the id has to reach a human rather than a log file.
-        print(f"THE BOT IS JOINING BUT WAS NOT RECORDED: {type(e).__name__}: {e}\n"
-              f"  bot id: {bot_id}  lane: {args.lane}\n"
-              f"  Add it by hand or the transcript will be thrown away.", file=sys.stderr)
-        return 1
+        res = send_notetaker(cfg, lane, args.url, requested_by=f"cli:{getpass.getuser()}",
+                             title=title, now=now)
     finally:
         lane.db.close()
+    if not res.ok:
+        print(res.text, file=sys.stderr)
+        return 1
 
-    print(f"bot {bot_id} is joining the {args.lane} meeting as {body['bot_name']!r}")
+    print(f"bot {res.bot_id} is joining the {args.lane} meeting as {cfg.meeting_bot_name!r}")
     print(f"  title    : {title}")
     print(f"  provider : {cfg.recall_transcript_provider} ({cfg.recall_transcript_model})")
     print(f"  languages: {', '.join(cfg.meeting_language_hints)}")

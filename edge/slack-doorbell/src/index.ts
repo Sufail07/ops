@@ -400,10 +400,28 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
         body = JSON.parse(payload)
       } else {
         // A slash command: no payload envelope, just form fields.
-        await queue(env, 'team', {
+        //
+        // The channel decides the lane, exactly as it does for a dropped recording above. A
+        // `/join` typed in a founder channel has to queue into the founder database or the
+        // founder drain never sees the row, and the notetaker never joins the call it was sent
+        // to. Hardcoding 'team' here put every founder meeting request in the shared workspace.
+        //
+        // The `?? 'team'` is the only default lane in this system and it is deliberate.
+        // Everywhere else an unmapped channel or calendar means stop -- see the file_shared
+        // comment above, and Settings.lane_for_calendar in core/settings.py, which says in so
+        // many words that there is no default. Stopping here would mean `/join` silently does
+        // nothing until somebody fills in TEAM_UPLOAD_CHANNELS and FOUNDER_UPLOAD_CHANNELS, and
+        // today both are unset: the command would be dead on arrival for everybody. The cost is
+        // real and accepted -- a founder who runs `/join` from a channel nobody mapped gets that
+        // meeting filed in the team lane. What makes it survivable is that the reply Python
+        // posts names the lane it chose, so they see where the notes are going while the call is
+        // still running and can map the channel. Do not "correct" this back to returning nothing.
+        const channel = form.get('channel_id')
+        const lane = laneForChannel(env, channel ?? undefined) ?? 'team'
+        await queue(env, lane, {
           kind: 'command', user: form.get('user_id') || '', actionId: form.get('command'),
           payload: Object.fromEntries(form), responseUrl: form.get('response_url'),
-          channel: form.get('channel_id'),
+          channel,
         })
         ctx.waitUntil(fireRoutine(env, 'A slash command was used and is queued.'))
         return ACK('Working on it…')

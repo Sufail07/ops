@@ -10,8 +10,16 @@ features:
     always_online: true
   slash_commands:
     - command: /ops
-      description: Ask Ops Brain (plan, why <task>)
-      usage_hint: "plan | why <task>"
+      description: Ask Ops Brain (plan, why <task>, join <link>)
+      usage_hint: "plan | why <task> | join <meeting link>"
+      should_escape: false
+    # The same dispatch as `/ops join`. NOT `/invite`: Slack ships that as a built-in ("add someone
+    # to a channel") and a custom command cannot take the name. If Slack ever refuses `/join` too,
+    # or another workspace app claims it -- commands are not namespaced and the most recently
+    # installed one wins -- delete this entry and tell people to use `/ops join`. No code changes.
+    - command: /join
+      description: Send the notetaker into a meeting that is happening now
+      usage_hint: "<meeting link> [title]"
       should_escape: false
 oauth_config:
   scopes:

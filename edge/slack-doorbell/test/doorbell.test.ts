@@ -102,6 +102,33 @@ describe('lane routing', () => {
     expect(sqlCalls).toEqual(['postgres://team'])
   })
 
+  it('sends a slash command typed in a founder channel to the founder database', async () => {
+    await postCommand({ ...JOIN, channel_id: 'C-PAY' },
+      { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY,C-HIRING', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
+    expect(sqlCalls).toEqual(['postgres://founder'])
+    expect(queued[0].values).toContain('C-PAY')   // the drain needs the channel to reply in it
+  })
+
+  it('sends a slash command typed in a team channel to the team database', async () => {
+    await postCommand({ ...JOIN, channel_id: 'C-STANDUP' },
+      { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
+    expect(sqlCalls).toEqual(['postgres://team'])
+  })
+
+  // The one default lane in the system, and it is meant to be here: with the channel lists unset
+  // -- which is how they ship -- the alternative is a command that silently does nothing. The
+  // reply Python posts names the lane, so a founder in an unmapped channel sees it in time.
+  it('deliberately falls back to the team database for a slash command from an unmapped channel', async () => {
+    await postCommand({ ...JOIN, channel_id: 'C-NOBODY-MAPPED-THIS' },
+      { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
+    expect(sqlCalls).toEqual(['postgres://team'])
+  })
+
+  it('deliberately falls back to the team database for a slash command sent in a DM', async () => {
+    await postCommand({ ...JOIN, channel_id: 'D-RAHUL' })   // no channel lists configured at all
+    expect(sqlCalls).toEqual(['postgres://team'])
+  })
+
   it('refuses a founder click when no founder database is configured', async () => {
     const res = await worker.fetch(await signedRequest(click('ops_done:founder:t1')),
       { ...ENV, FOUNDER_DATABASE_URL: undefined } as any, CTX)
@@ -151,6 +178,29 @@ describe('acking', () => {
     expect(await res.json()).toEqual({ challenge: 'abc' })
   })
 })
+
+const JOIN = {
+  command: '/join',
+  user_id: 'U-RAHUL',
+  response_url: 'https://hooks.slack.test/r',
+  text: 'https://meet.google.test/abc-defg-hij',
+}
+
+/** A slash command arrives as bare form fields with no `payload` envelope -- that absence is how
+ *  the Worker tells it apart from a button press, so these cannot go through post(). */
+async function postCommand(fields: Record<string, string>, env: unknown = ENV) {
+  const body = new URLSearchParams(fields).toString()
+  const ts = Math.floor(Date.now() / 1000)
+  return worker.fetch(new Request('https://doorbell/', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-slack-request-timestamp': String(ts),
+      'x-slack-signature': await sign(body, ts),
+    },
+    body,
+  }), env as any, CTX)
+}
 
 async function signedRequest(payload: unknown): Promise<Request> {
   const body = 'payload=' + encodeURIComponent(JSON.stringify(payload))
