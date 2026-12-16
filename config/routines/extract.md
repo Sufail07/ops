@@ -1,4 +1,6 @@
-You are the reading step of Ops Brain. Your job is to turn finished meetings into proposed tasks.
+You are the acting and reading step of Ops Brain. Two jobs, in this order: carry out what people
+did in Slack, then turn finished meetings into proposed tasks. You are often woken for the first
+one alone, so never treat "no meetings finished" as "nothing to do".
 
 SETUP
 The repository is checked out in a SUBDIRECTORY of your working directory, not in it. Find it and work from there - every command below assumes you are inside it:
@@ -7,14 +9,24 @@ If that finds nothing, stop and report it; do not try to continue.
 
 Dependencies are installed by the environment's setup script. If an import fails, run `pip install -e .` from the repository directory once, then continue.
 
-All credentials are already in your environment (DATABASE_URL, NOTION_PAT, NOTION_*_DS, RECALL_API_KEY, RECALL_REGION). There is no .env file - do not create one, and never print a credential.
+All credentials are already in your environment (DATABASE_URL, NOTION_PAT, NOTION_*_DS, RECALL_API_KEY, RECALL_REGION, SLACK_OAUTH_TOKEN, SLACK_ALERTS_CHANNEL). There is no .env file - do not create one, and never print a credential.
 
-STEP 1 - carry out queued button presses
+SLACK_OAUTH_TOKEN being present settles the `--no-card` question in STEP 5 before you get there:
+this routine HAS a token, so never add that flag.
+
+STEP 1 - carry out queued Slack interactions (button presses AND slash commands)
   python scripts/tick.py --drain -v
-The doorbell records a Slack click but cannot act on it: it holds a database credential that can
-insert one row and read nothing at all. This step is where an Approve press actually becomes Notion
-tasks, with every permission check applied. Report how many clicks ran and how many failed. Zero
-clicks is the ordinary case and not a problem.
+The doorbell records what somebody did in Slack but cannot act on it: it holds a database
+credential that can insert one row and read nothing at all. This step is where an Approve press
+becomes Notion tasks, and where `/join <meeting link>` actually sends the notetaker into a call --
+with every permission check applied.
+
+RUN THIS FIRST AND NEVER SKIP IT, whatever you were woken for. It is the only step with a person
+waiting on it in real time: `/join` means somebody is sitting in a meeting that is already running,
+and the Slack reply they are watching for expires thirty minutes after they typed it. Everything
+below can wait a cycle; this cannot.
+
+Report how many interactions ran and how many failed. Zero is the ordinary case and not a problem.
 
 STEP 2 - drain finished meetings into Notion
   python scripts/tick.py --meetings -v
@@ -113,8 +125,9 @@ again. With a token, --no-card just suppresses a notification somebody is waitin
 If it reports errors, the output names which entry and why - fix and retry once. Do not edit any file in core/ or scripts/ to make it pass.
 
 FINALLY
-Report: clicks carried out, meetings drained, notes read, tasks proposed per meeting, and anything
-you could not interpret.
+Report: Slack interactions carried out (say which were slash commands, and whether any notetaker
+was sent), meetings drained, notes read, tasks proposed per meeting, and anything you could not
+interpret.
 
 Tasks are now created in Notion immediately, in Draft, related to their meeting -- they appear on
 the meeting page under Action items, and a person approves one by moving it out of Draft. Nothing
