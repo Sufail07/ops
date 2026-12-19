@@ -189,9 +189,11 @@ def build_bolt_app(rt: Runtime, cfg: Settings, client: Any | None = None):
             log.exception("slip submit failed")
             client.chat_postMessage(channel=body["user"]["id"], text="Something went wrong sending that request. Please try again.")
 
-    # Both names reach the same dispatch. `/invite` is not among them: Slack ships it as a built-in
-    # ("add someone to a channel") and a custom command cannot take that name.
-    for name in ("/ops", "/join"):
+    # Every name reaches the same dispatch, and the list comes from actions.NOTETAKER_NAMES so a
+    # command registered in Slack but forgotten here cannot happen. Registering a name the Slack
+    # app does not declare is harmless -- Slack simply never sends it -- which is why `/join` is
+    # still here after the workspace refused it.
+    for name in ("/ops", *(f"/{n}" for n in A.NOTETAKER_NAMES)):
         @app.command(name)
         def _command(ack, command, respond):
             ack()

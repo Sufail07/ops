@@ -103,14 +103,14 @@ describe('lane routing', () => {
   })
 
   it('sends a slash command typed in a founder channel to the founder database', async () => {
-    await postCommand({ ...JOIN, channel_id: 'C-PAY' },
+    await postCommand({ ...NOTETAKER, channel_id: 'C-PAY' },
       { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY,C-HIRING', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
     expect(sqlCalls).toEqual(['postgres://founder'])
     expect(queued[0].values).toContain('C-PAY')   // the drain needs the channel to reply in it
   })
 
   it('sends a slash command typed in a team channel to the team database', async () => {
-    await postCommand({ ...JOIN, channel_id: 'C-STANDUP' },
+    await postCommand({ ...NOTETAKER, channel_id: 'C-STANDUP' },
       { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
     expect(sqlCalls).toEqual(['postgres://team'])
   })
@@ -119,13 +119,13 @@ describe('lane routing', () => {
   // -- which is how they ship -- the alternative is a command that silently does nothing. The
   // reply Python posts names the lane, so a founder in an unmapped channel sees it in time.
   it('deliberately falls back to the team database for a slash command from an unmapped channel', async () => {
-    await postCommand({ ...JOIN, channel_id: 'C-NOBODY-MAPPED-THIS' },
+    await postCommand({ ...NOTETAKER, channel_id: 'C-NOBODY-MAPPED-THIS' },
       { ...ENV, FOUNDER_UPLOAD_CHANNELS: 'C-PAY', TEAM_UPLOAD_CHANNELS: 'C-STANDUP' })
     expect(sqlCalls).toEqual(['postgres://team'])
   })
 
   it('deliberately falls back to the team database for a slash command sent in a DM', async () => {
-    await postCommand({ ...JOIN, channel_id: 'D-RAHUL' })   // no channel lists configured at all
+    await postCommand({ ...NOTETAKER, channel_id: 'D-RAHUL' })   // no channel lists configured at all
     expect(sqlCalls).toEqual(['postgres://team'])
   })
 
@@ -179,8 +179,8 @@ describe('acking', () => {
   })
 })
 
-const JOIN = {
-  command: '/join',
+const NOTETAKER = {
+  command: '/notetaker',
   user_id: 'U-RAHUL',
   response_url: 'https://hooks.slack.test/r',
   text: 'https://meet.google.test/abc-defg-hij',

@@ -18,13 +18,13 @@ STEP 1 - carry out queued Slack interactions (button presses AND slash commands)
   python scripts/tick.py --drain -v
 The doorbell records what somebody did in Slack but cannot act on it: it holds a database
 credential that can insert one row and read nothing at all. This step is where an Approve press
-becomes Notion tasks, and where `/join <meeting link>` actually sends the notetaker into a call --
-with every permission check applied.
+becomes Notion tasks, and where `/notetaker <meeting link>` actually sends the notetaker into a
+call -- with every permission check applied.
 
 RUN THIS FIRST AND NEVER SKIP IT, whatever you were woken for. It is the only step with a person
-waiting on it in real time: `/join` means somebody is sitting in a meeting that is already running,
-and the Slack reply they are watching for expires thirty minutes after they typed it. Everything
-below can wait a cycle; this cannot.
+waiting on it in real time: `/notetaker` means somebody is sitting in a meeting that is already
+running, and the Slack reply they are watching for expires thirty minutes after they typed it.
+Everything below can wait a cycle; this cannot.
 
 Report how many interactions ran and how many failed. Zero is the ordinary case and not a problem.
 

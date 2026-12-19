@@ -4,11 +4,11 @@ Until now every bot was booked from a calendar event, so `calendar_event_id` ans
 "which meeting is this?" and "who decided it belonged to this lane?" -- the invited address did,
 before anybody typed anything.
 
-A bot sent from Slack has neither. Somebody pastes a link into `/join` and a person, not a
+A bot sent from Slack has neither. Somebody pastes a link into `/notetaker` and a person, not a
 calendar, chooses the lane. That makes two facts worth keeping that the calendar path never
 needed:
 
-  meeting_url   The only handle on an ad-hoc call. Without it, a second `/join` for a link the
+  meeting_url   The only handle on an ad-hoc call. Without it, a second `/notetaker` for a link the
                 notetaker is already sitting in cannot be recognised, and two bots walk into the
                 same meeting -- which participants see, and which bills twice.
 

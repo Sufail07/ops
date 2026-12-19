@@ -9,7 +9,7 @@ Everything downstream is identical. The same bot, the same recording config, the
 `meeting_bots` row; recording.done and transcript.done cannot tell the two apart, and neither can
 the Notion page that comes out the other end.
 
-Used by `/join` in Slack (core/slack/actions.py) and by scripts/record_meeting.py. Both go through
+Used by `/notetaker` in Slack (core/slack/actions.py) and by scripts/record_meeting.py. Both go through
 `send_notetaker` so the two can never drift -- the CLI having its own copy of the Recall call is
 how the audio-only fix in 843891b would have had to land twice.
 """
@@ -41,23 +41,37 @@ class Invite:
     bot_id: str | None = None
 
 
+# Quotes a person types round a url, including the curly ones a phone keyboard substitutes, and
+# the backticks somebody uses to stop Slack linkifying it.
+QUOTES = "\"'`\u201c\u201d\u2018\u2019"
+
+
 def unwrap_slack_url(token: str) -> str:
-    """Slack's own mangling, undone.
+    """Slack's own mangling, and the user's, undone.
 
-    Slack auto-links anything url-shaped even when the command is registered with
-    `should_escape: false`, so what actually arrives is `<https://meet.google.com/abc-defg-hij>`,
-    and when Slack shortened it for display or the person typed a label,
-    `<https://meet.google.com/abc-defg-hij|meet.google.com/abc-defg-hij>`.
+    Two separate things wrap the url before it gets here, and either can be outermost:
 
-    Passing either to Recall is a 400 on a link that looks perfectly correct in the Slack message
-    everyone is staring at. This is the single most likely way this command fails in production,
-    and it fails for every invocation, not an edge case.
+      * Slack auto-links anything url-shaped even with `should_escape: false`, so what arrives is
+        `<https://meet.google.com/abc-defg-hij>`, and when it shortened the display text,
+        `<https://meet.google.com/abc-defg-hij|meet.google.com/abc-defg-hij>`.
+      * People quote links. `/notetaker "https://..."` is the obvious way to write a command that takes
+        an argument, and a phone keyboard turns the straight quote into a curly one.
+
+    Both produce a string that is *not* a url, so Recall is never reached and the person is told
+    their perfectly correct link is not a meeting link. Peel in a loop rather than in a fixed
+    order, because `"<url>"` and `<"url">` both happen.
     """
     token = token.strip()
-    if token.startswith("<") and token.endswith(">"):
-        token = token[1:-1]
+    for _ in range(4):          # bounded: each pass must remove a layer or we stop
+        before = token
+        if len(token) > 1 and token[0] in QUOTES and token[-1] in QUOTES:
+            token = token[1:-1].strip()
+        if len(token) > 1 and token.startswith("<") and token.endswith(">"):
+            token = token[1:-1].strip()
+        if token == before:
+            break
     # `|` separates the href from Slack's display text; the href is always first.
-    return token.partition("|")[0].strip().rstrip(".,;")
+    return token.partition("|")[0].strip().strip(QUOTES).rstrip(".,;").strip(QUOTES)
 
 
 def is_meeting_url(url: str) -> bool:
@@ -94,7 +108,7 @@ def default_title(now: datetime) -> str:
 def lane_note(lane: Lane) -> str:
     """Where these notes are about to land, in words, on every reply.
 
-    `/join` is the one path where a *person* picks the lane, and they pick it by being in a
+    `/notetaker` is the one path where a *person* picks the lane, and they pick it by being in a
     channel rather than by saying so. Naming the destination is what makes a wrong channel
     recoverable: a founder who runs this where the mapping does not reach sees "the shared Notion
     workspace" immediately and can stop the bot, instead of finding out when the page appears.

@@ -1,5 +1,11 @@
 # Paste into: api.slack.com/apps -> Create New App -> From a manifest (YAML tab).
-# Socket Mode: the app connects out to Slack, so no public URL is needed for the MVP.
+#
+# This is the Socket Mode MVP: the app connects out to Slack, so no public URL is needed. It is
+# NOT how production runs. The deployed app uses the doorbell (edge/slack-doorbell), which means
+# socket_mode_enabled is off and every surface below needs its own Request URL pointing at the
+# Worker -- slash commands and interactivity are separate fields in the app config, and filling in
+# one does not fill in the other. An app created from this file as-is will take button presses but
+# drop every slash command on the floor, because Slack has nowhere to send them.
 display_information:
   name: Ops Brain
   description: Turns meeting decisions into tasks, flags slips early, and sends follow-ups.
@@ -10,14 +16,20 @@ features:
     always_online: true
   slash_commands:
     - command: /ops
-      description: Ask Ops Brain (plan, why <task>, join <link>)
-      usage_hint: "plan | why <task> | join <meeting link>"
+      description: Ask Ops Brain (plan, why <task>, notetaker <link>)
+      usage_hint: "plan | why <task> | notetaker <meeting link>"
       should_escape: false
-    # The same dispatch as `/ops join`. NOT `/invite`: Slack ships that as a built-in ("add someone
-    # to a channel") and a custom command cannot take the name. If Slack ever refuses `/join` too,
-    # or another workspace app claims it -- commands are not namespaced and the most recently
-    # installed one wins -- delete this entry and tell people to use `/ops join`. No code changes.
-    - command: /join
+    # The same dispatch as `/ops notetaker`, and the name people actually type.
+    #
+    # It is not `/invite` and not `/join`. Slack ships `/invite` as a built-in ("add someone to a
+    # channel") and no app may claim it. `/join` looks free but this workspace refused it with
+    # "not a valid command" -- Slack reserves a set of names it does not publish in full, so the
+    # only way to know a name is available is to try to register it.
+    #
+    # If `/notetaker` is ever taken too -- commands are not namespaced and the most recently
+    # installed app wins -- delete this entry and tell people `/ops notetaker <link>`. That path
+    # needs no code change; see NOTETAKER_NAMES in core/slack/actions.py.
+    - command: /notetaker
       description: Send the notetaker into a meeting that is happening now
       usage_hint: "<meeting link> [title]"
       should_escape: false

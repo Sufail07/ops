@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"that is not a meeting link I can join; I can join {SUPPORTED}", file=sys.stderr)
         return 2
 
-    # The same call `/join` makes in Slack. Sharing it is the point: a second copy of the Recall
+    # The same call `/notetaker` makes in Slack. Sharing it is the point: a second copy of the Recall
     # request here is how the recording config drifts between the two ways in.
     try:
         res = send_notetaker(cfg, lane, args.url, requested_by=f"cli:{getpass.getuser()}",

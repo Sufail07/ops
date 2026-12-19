@@ -30,7 +30,7 @@ from core.settings import Settings
 log = logging.getLogger("ops.slack.actions")
 
 HELP = ("*Ops Brain*\n• `/ops plan` — your top priorities\n• `/ops why <task>` — why a task ranks where it does\n"
-        "• `/join <meeting link>` — send the notetaker into a call that is happening now\n"
+        "• `/notetaker <meeting link>` — send the notetaker into a call that is happening now\n"
         "Tap the buttons on alerts to mark work done, confirm it is on track, or propose a new date.")
 
 UUID = re.compile(r"^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", re.I)
@@ -340,7 +340,14 @@ def why_task(rt: Runtime, query: str, today: date) -> str:
     return "\n".join(out)
 
 
-# ----- /join ---------------------------------------------------------------------------------
+# ----- /notetaker ----------------------------------------------------------------------------
+# Every name that means "send the notetaker": as a top-level slash command (`/notetaker <link>`)
+# and as an `/ops` verb (`/ops notetaker <link>`). core/slack/app.py registers a Socket Mode
+# handler per entry, so adding a name here is the whole change -- the deployed doorbell needs no
+# edit at all, because it forwards whatever command Slack sent it. `/invite` must never be added:
+# Slack ships it as a built-in ("add someone to a channel") and an app cannot claim that name.
+NOTETAKER_NAMES = ("notetaker", "join")
+
 # Long enough that a second person in the same call is clearly a duplicate, short enough that a
 # meeting which genuinely restarts (the bot was removed, the link reused for the next slot) can be
 # recorded again without waiting.
@@ -349,7 +356,7 @@ DEDUPE_WINDOW = timedelta(minutes=15)
 
 def join_meeting(rt: Runtime, cfg: Settings, slack_uid: str, channel_id: str | None, text: str,
                  now: datetime | None = None) -> ActionResult:
-    """`/join <meeting link> [title]` -- send the notetaker into a call happening right now.
+    """`/notetaker <meeting link> [title]` -- send the notetaker into a call happening right now.
 
     The channel decides the lane, the same structural rule a dropped recording follows
     (Settings.lane_for_upload_channel). It differs in one knowing way: an unmapped channel falls
@@ -364,7 +371,7 @@ def join_meeting(rt: Runtime, cfg: Settings, slack_uid: str, channel_id: str | N
     url, title = I.parse_meeting_url(text)
     if not url:
         return ActionResult(False, "Give me a meeting link to join, like "
-                                   "`/join https://meet.google.com/abc-defg-hij`.\n"
+                                   "`/notetaker https://meet.google.com/abc-defg-hij`.\n"
                                    f"I can join {I.SUPPORTED}.")
     if not cfg.recall_api_key:
         return ActionResult(False, "No notetaker is configured (RECALL_API_KEY is not set), so I "
@@ -409,12 +416,15 @@ def run_command(rt: Runtime, cfg: Settings, command: dict[str, Any]) -> ActionRe
     "I don't know how to handle '/ops'".
     """
     text = (command.get("text") or "").strip()
-    # `/join <url>` and `/ops join <url>` are the same command. Slack ships a built-in `/invite`
-    # that cannot be overridden, and a bare `/join` is generic enough that another workspace app
-    # could claim it (commands are not namespaced; most-recently-installed wins), so the `/ops`
-    # form is the fallback that needs no code change if either happens.
-    if (command.get("command") or "").lstrip("/") == "join":
-        text = f"join {text}"
+    # `/notetaker <url>`, `/ops notetaker <url>` and `/ops join <url>` are all the same command.
+    # Two names exist because a top-level command can be taken away from us at any time and the
+    # `/ops` form cannot: `/invite` is a Slack built-in no app may override, `/join` was refused by
+    # this workspace, and nothing stops another app claiming `/notetaker` tomorrow -- commands are
+    # not namespaced and the most recently installed one wins. If that happens, people fall back to
+    # `/ops notetaker` with no code change. `join` stays accepted as a verb because it is what the
+    # docs and the Slack usage hints said first, and silently rejecting it would read as a bug.
+    if (command.get("command") or "").lstrip("/") in NOTETAKER_NAMES:
+        text = f"notetaker {text}"
 
     uid = command.get("user_id") or ""
     today = WorkingHours.from_settings(cfg).local_today(datetime.now(timezone.utc))
@@ -424,8 +434,7 @@ def run_command(rt: Runtime, cfg: Settings, command: dict[str, Any]) -> ActionRe
         return ActionResult(True, my_plan(rt, uid, today))
     if text.startswith("why "):
         return ActionResult(True, why_task(rt, text[4:].strip(), today))
-    if text == "join":
-        return join_meeting(rt, cfg, uid, command.get("channel_id"), "")
-    if text.startswith("join "):
-        return join_meeting(rt, cfg, uid, command.get("channel_id"), text[5:].strip())
+    verb, _, rest = text.partition(" ")
+    if verb in NOTETAKER_NAMES:
+        return join_meeting(rt, cfg, uid, command.get("channel_id"), rest.strip())
     return ActionResult(False, "I don't know that command.\n" + HELP)

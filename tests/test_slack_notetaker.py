@@ -1,4 +1,4 @@
-"""`/join <meeting link>` -- sending the notetaker from Slack.
+"""`/notetaker <meeting link>` -- sending the notetaker from Slack.
 
 The Recall call is faked; everything else is real, including Postgres, because what is under test
 is the routing and the guards rather than Recall's ability to accept a url:
@@ -86,10 +86,17 @@ def join(rt, uid="U-RAHUL", channel="C-STANDUP", text=MEET, recall=None, now=NOW
     f"<{MEET}>",                                   # Slack auto-links it
     f"<{MEET}|meet.google.com/abc-defg-hij>",      # ...and shortens the display text
     f"  <{MEET}>  ",
+    f'"{MEET}"',                                   # a person quoting the argument
+    f"'{MEET}'",
+    f'"<{MEET}>"',                                 # quoted AND auto-linked
+    f'<"{MEET}">',                                 # ...in the other order
+    f"\u201c{MEET}\u201d",                         # a phone keyboard's curly quotes
+    f"`{MEET}`",                                   # backticks, to stop Slack linkifying it
+    f'"<{MEET}|meet.google.com/abc-defg-hij>"',
 ])
-def test_a_slack_wrapped_url_is_unwrapped_before_it_reaches_recall(raw):
-    """Slack auto-links urls even with should_escape:false. If this breaks, *every* /join fails --
-    with a 400 from Recall on a link that looks perfectly correct in the Slack message."""
+def test_a_wrapped_url_is_unwrapped_before_it_reaches_recall(raw):
+    """Two things wrap the url: Slack's auto-linking and the person's own quotes. Either breaks
+    every /notetaker, and it breaks it by telling them their correct link is not a meeting link."""
     assert I.parse_meeting_url(raw) == (MEET, None)
 
 
@@ -244,31 +251,37 @@ def test_no_recall_key_says_so_instead_of_failing_obscurely(rt):
 
 
 # ---------------------------------------------------------------- dispatch
-def test_both_join_and_ops_join_reach_the_same_handler(rt):
-    """`/invite` is a Slack built-in, and a bare `/join` could be claimed by another app, so
-    `/ops join` has to keep working as the fallback that needs no code change."""
-    # Distinct links: run_command stamps its own clock, so reusing one url would trip the
-    # duplicate guard on the second pass rather than testing the dispatch.
-    one, two = MEET, "https://meet.google.com/zzz-yyyy-xxx"
-    for command in ({"command": "/join", "text": one}, {"command": "/ops", "text": f"join {two}"}):
-        recall = FakeRecall(f"bot-{command['command']}")
+def test_every_name_for_the_notetaker_reaches_the_same_handler(rt):
+    """Slash command names can be taken away: `/invite` is a Slack built-in no app may claim, and
+    `/join` was refused outright by the workspace. `/ops notetaker` is the fallback that survives
+    losing the top-level name, and the `join` verb is kept because it is what the docs said first.
+    If any of these stops routing, somebody in a live meeting gets "I don't know that command"."""
+    # One link per name: run_command stamps its own clock, so reusing a url would trip the
+    # duplicate guard on the later passes rather than testing the dispatch.
+    links = {
+        "/notetaker":           {"command": "/notetaker", "text": MEET},
+        "/ops notetaker":       {"command": "/ops", "text": "notetaker https://meet.google.com/zzz-yyyy-xxx"},
+        "/ops join (legacy)":   {"command": "/ops", "text": "join https://meet.google.com/qqq-wwww-eee"},
+    }
+    for name, command in links.items():
+        recall = FakeRecall(f"bot-{name}")
         original = I.RecallClient
         I.RecallClient = lambda *a, **k: recall      # noqa: ARG005
         try:
             res = A.run_command(rt, CFG, {**command, "user_id": "U-RAHUL", "channel_id": "C-STANDUP"})
         finally:
             I.RecallClient = original
-        assert res.ok, res.text
-        assert recall.calls[0]["url"] in (one, two)
+        assert res.ok, f"{name}: {res.text}"
+        assert recall.calls, f"{name} did not reach Recall"
 
 
-def test_join_with_no_link_explains_itself_rather_than_failing(rt):
-    assert "meeting link" in A.run_command(rt, CFG, {"command": "/join", "text": "",
+def test_notetaker_with_no_link_explains_itself_rather_than_failing(rt):
+    assert "meeting link" in A.run_command(rt, CFG, {"command": "/notetaker", "text": "",
                                                      "user_id": "U-RAHUL", "channel_id": "C"}).text
 
 
-def test_help_mentions_join(rt):
-    assert "/join" in A.run_command(rt, CFG, {"command": "/ops", "text": "", "user_id": "U-RAHUL"}).text
+def test_help_mentions_notetaker(rt):
+    assert "/notetaker" in A.run_command(rt, CFG, {"command": "/ops", "text": "", "user_id": "U-RAHUL"}).text
 
 
 def test_a_queued_slash_command_reaches_the_command_dispatch(rt):
@@ -282,10 +295,10 @@ def test_a_queued_slash_command_reaches_the_command_dispatch(rt):
     assert "I don't know how to handle" not in res.text
 
 
-def test_a_queued_join_command_sends_the_bot(rt):
+def test_a_queued_notetaker_command_sends_the_bot(rt):
     recall = FakeRecall()
-    click = {"kind": "command", "slack_user_id": "U-RAHUL", "action_id": "/join",
-             "payload": {"command": "/join", "text": f"<{MEET}>", "user_id": "U-RAHUL",
+    click = {"kind": "command", "slack_user_id": "U-RAHUL", "action_id": "/notetaker",
+             "payload": {"command": "/notetaker", "text": f"<{MEET}>", "user_id": "U-RAHUL",
                          "channel_id": "C-STANDUP"}}
     original = I.RecallClient
     I.RecallClient = lambda *a, **k: recall          # noqa: ARG005

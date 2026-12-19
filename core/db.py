@@ -410,7 +410,7 @@ class Database:
     def recent_bot_for_url(self, meeting_url: str, since: datetime) -> dict[str, Any] | None:
         """The last notetaker sent to this link since `since`, if there was one.
 
-        Guards the one mistake `/join` makes easy: two people in the same call both sending the
+        Guards the one mistake `/notetaker` makes easy: two people in the same call both sending the
         bot, or one person pressing enter twice because Slack's ack is quiet. Recall accepts both
         happily and two notetakers walk in, which every participant can see.
 
