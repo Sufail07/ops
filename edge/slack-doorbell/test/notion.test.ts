@@ -158,3 +158,47 @@ describe('waking the reader', () => {
     expect(queued).toHaveLength(1)      // still recorded, just not worth waking for
   })
 })
+
+/**
+ * Who edited the page decides whether it is news.
+ *
+ * Pressing Done or Approve in Slack ends as update_page in core/slack/actions.py, so most property
+ * writes here are our own and Notion reports them as a bot. Waking for those pays twice for one
+ * button press, and a run that writes a property would produce the event that starts the next run.
+ */
+describe('our own writes coming back', () => {
+  const byBot = { authors: [{ id: 'bot-1', type: 'bot' }] }
+  const byPerson = { authors: [{ id: 'user-1', type: 'person' }] }
+
+  it('does not wake a session for a change this system made itself', async () => {
+    await post({ ...EVENT, id: 'evt-bot', ...byBot })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(fired.some((u) => u.includes('/fire'))).toBe(false)
+  })
+
+  it('still records a change this system made itself, so the trail is complete', async () => {
+    await post({ ...EVENT, id: 'evt-bot-2', ...byBot })
+    expect(queued).toHaveLength(1)
+    expect(queued[0].values).toContain('evt-bot-2')
+  })
+
+  it('wakes for a person editing in the Notion UI, which is the whole point', async () => {
+    await post({ ...EVENT, id: 'evt-person', ...byPerson })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(fired.some((u) => u.includes('/fire'))).toBe(true)
+  })
+
+  it('wakes when a person and a bot both edited, because the person still decided something', async () => {
+    await post({ ...EVENT, id: 'evt-both', authors: [...byBot.authors, ...byPerson.authors] })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(fired.some((u) => u.includes('/fire'))).toBe(true)
+  })
+
+  it('wakes when Notion sends no authors at all, because unknown is not evidence of a bot', async () => {
+    // Fail open on purpose. A redundant session costs money; a missed approval leaves a task in
+    // Draft with somebody waiting on it, and nothing says why.
+    await post({ ...EVENT, id: 'evt-none', authors: [] })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(fired.some((u) => u.includes('/fire'))).toBe(true)
+  })
+})

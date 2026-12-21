@@ -196,6 +196,31 @@ async function verifyNotion(raw: string, headers: Headers, secret: string | unde
 const NOTION_NEEDS_WORK = new Set(['page.properties_updated'])
 
 /**
+ * Did a person do this, or did we?
+ *
+ * Notion reports the editor of every change, and most property writes in this system are our own:
+ * pressing Done or Approve in Slack ends as `lane.notion.update_page(...)` in core/slack/actions.py,
+ * authenticated with NOTION_PAT. Notion sees an integration, not the person who tapped the button,
+ * and -- Notion does not document whether it suppresses an integration's own edits -- may well
+ * hand that change straight back to us.
+ *
+ * Firing a session for it is at best paying twice for one button press: the Slack doorbell already
+ * woke the routine, and it was that very run which wrote the property. At worst it sustains
+ * itself, because a run that writes a property produces the event that starts the next run.
+ *
+ * Nothing is lost by ignoring these. An event we authored carries no news -- the code made that
+ * change and already acted on it. Only a person editing in the Notion UI tells us something the
+ * database does not already know.
+ *
+ * Unknown means fire. An empty or missing `authors` is not evidence of a bot, and missing a real
+ * approval is far worse than one redundant session: the task sits in Draft and somebody waits.
+ */
+function authoredOnlyByBots(body: any): boolean {
+  const authors = Array.isArray(body?.authors) ? body.authors : []
+  return authors.length > 0 && authors.every((a: any) => a?.type === 'bot')
+}
+
+/**
  * Notion's door.
  *
  * The first request is special and unsigned: on creating a subscription Notion posts a
@@ -239,7 +264,11 @@ async function notionDoor(req: Request, env: Env, ctx: ExecutionContext): Promis
     eventId: String(body.id ?? crypto.randomUUID()),
     payload: body,
   })
-  if (NOTION_NEEDS_WORK.has(event)) ctx.waitUntil(fireRoutine(env, `A Notion ${event} event arrived.`))
+  // Queued above either way, so the record is complete and a bot-authored change is still
+  // auditable. Only the decision to spend a session on it is filtered.
+  if (NOTION_NEEDS_WORK.has(event) && !authoredOnlyByBots(body)) {
+    ctx.waitUntil(fireRoutine(env, `A Notion ${event} event arrived.`))
+  }
   return new Response('', { status: 200 })
 }
 
