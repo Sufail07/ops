@@ -77,6 +77,25 @@ describe('the one-time handshake', () => {
     }), ENV as any, CTX)
     expect(queued).toHaveLength(0)
   })
+
+  it('logs the token itself, not merely that one arrived', async () => {
+    // The bug this exists to stop: the log line announced the handshake without the value. Notion
+    // sends the token once, in this body, and never shows it again; the Worker does not queue it
+    // and Workers Logs are off. A notice without the value loses the subscription's signing key
+    // for good, and the only way back is to delete the subscription in Notion and remake it.
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await worker.fetch(new Request('https://doorbell/notion', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ verification_token: 'tok_abc123' }),
+      }), ENV as any, CTX)
+      const printed = log.mock.calls.map((c) => c.join(' ')).join('\n')
+      expect(printed).toContain('tok_abc123')
+    } finally {
+      log.mockRestore()
+    }
+  })
 })
 
 describe('authenticity', () => {

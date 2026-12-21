@@ -213,8 +213,15 @@ async function notionDoor(req: Request, env: Env, ctx: ExecutionContext): Promis
   }
 
   if (body.verification_token) {
-    // Printed, never stored: this runs once, by a person who is watching the logs for it.
-    console.log('notion verification_token received; set it as NOTION_WEBHOOK_SECRET')
+    // Printed, never stored: this runs once, by a person watching `wrangler tail` for it.
+    //
+    // The token MUST be in the log line. Notion sends it exactly once, in this body, and shows it
+    // nowhere in its UI afterwards; the Worker does not queue this request, and Workers Logs are
+    // off. So a line that announces the arrival without the value -- which is what this was --
+    // loses the token for good, and the only way back is to delete the subscription in Notion and
+    // create it again. It is a signing key, so it belongs in a tail somebody is watching and in
+    // `wrangler secret put NOTION_WEBHOOK_SECRET`, not anywhere it is retained.
+    console.log(`notion verification_token=${body.verification_token} -- set it as NOTION_WEBHOOK_SECRET`)
     return new Response('', { status: 200 })
   }
 
